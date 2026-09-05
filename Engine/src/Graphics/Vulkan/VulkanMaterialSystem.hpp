@@ -122,7 +122,7 @@ namespace Cori {
 			[[nodiscard]] static uint64_t GetMaterialSlotMapBDA();
 
 			static constexpr bool EnableHotReload = true;
-			static constexpr bool EnableAutoHotReload = false;
+			static constexpr bool EnableAutoHotReload = true;
 
 		protected:
 			friend class SceneRenderer;

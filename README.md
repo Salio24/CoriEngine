@@ -151,10 +151,12 @@ The renderer is the largest subsystem in the engine by a wide margin, and the pa
 
 - **Docking editor shell:** an ImGui dockspace with a persistent default layout, keyboard-driven dock navigation, floating window move/resize, panel shortcuts, a launcher and a custom (and some Catppuccin)  palette(s).
 - **Scene viewport:** renders into a `PersistentRenderTarget` handed to ImGui as a texture, with a fly camera, relative-mouse capture, and settled resize handling.
-- **Entity picking & highlighting:** click to select and hover to highlight, resolved by a GPU picking pass writing entity IDs, read back asynchronously through a ticketed ring so the main thread never stalls. Selection and hover get distinct outline colors.
+- **Entity picking & highlighting:** click to select and hover to highlight, resolved by a GPU picking pass writing entity IDs, read back asynchronously through a ticketed ring. Selection and hover get distinct outline colors.
 - **Content browser:** a virtual asset tree backed by an `efsw` file watcher with incremental targeted rescans, pending/unresolved entry handling for files still being written.
 - **Thumbnail cache:** meshes and materials are rendered off-screen into a shared thumbnail atlas with multiple size classes, framed automatically from the mesh-space AABB, textures are shown directly. Thumbnails refresh when the underlying asset hot-reloads or the required thumbnail resolution changes.
 - **Console panel:** the reflection based CVars and command console in-editor, with completion, contextual usage hints, and a log view filtered by level, text, and a tag tree that sets per-tag level floors at the source - so filtering actually removes cost from the logging path rather than just hiding lines.
+- **Guizmos:** view guizmo and entity Position/Rotation/Scale guizmos. Entity guizmos have 2 modes, AABB corrected and not corrected, with it enabled guizmo is positioned at the center of the mesh AABB.
+- **Drag & Drop:** you can drag and drop meshes or materials onto the entities in the viewport.
 
 ### Physics & Audio
 
@@ -225,16 +227,20 @@ I explicitly rejected/avoid: deferred shading, TAA in any form with an accumulat
 
 ### Editor
 
-Snowflake v1 is the current focus. Still to come:
+Still to come:
 
-- **Component inspector** will be built on C++26 reflection, following the same annotation pattern the CVar system already uses rather than inventing a second registration mechanism.
-- **Scene hierarchy panel**, transform gizmos, and multi-selection.
+- **Proper component inspector** will be built on C++26 reflection, following the same annotation pattern the CVar system already uses rather than inventing a second registration mechanism. (at least I think so rn, really depends on the C++ hot reloading scripting stuff)
+- **Scene hierarchy panel**
+- **Multi-selection**
 - **Scene serialization and a project format**, so a scene is a file rather than code in `EditorLayer.cpp`.
 - **Asset creation and editing** from the content browser - materials and shader effects first.
+- **Command list** undo and redo support basically.
+
+I'm not a fan of UI and tooling work, currently the editor is capable of doing very basic things that I need it to do, I will stop with it for now and come back after I have some proper good looking rendering.
 
 ### C++ Hot Reload Scripting
 
-Scripting will be **C++ hot reload**, not a scripting language: game code builds into a plugin-style module with stable entry points and a stable ABI across reloads. The boundary is already being treated as an invariant in the renderer design - the engine owns all rendering types, game code holds handles and POD components only, and nothing in the renderer stores a pointer into game-module memory or dispatches through a game-defined vtable.
+Scripting will be **C++ hot reload**: haven't dove into that yet, but it is already decided.
 
 ### Other
 
