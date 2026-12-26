@@ -9,7 +9,7 @@
 #include "Core/Threading/MainThreadComandQueue.hpp"
 #include "Core/Threading/ThreadPool.hpp"
 #include "Graphics/Vulkan/VulkanEngine.hpp"
-#include "FramePacer.hpp"
+#include "Core/Threading/Tbb.hpp"
 
 /**
  * @brief Global engine namespace.
@@ -124,8 +124,64 @@ namespace Cori {
 			 * @return Future that will hold the result of invoke result of the passed callable.
 			 */
 			template <class F, class... Args>
-			static std::future<std::invoke_result_t<F, Args...>> SubmitWorkerTask(F&& f, Args&&... args) {
-				return s_Instance->m_WorkerPool.Submit(std::forward<F>(f), std::forward<Args>(args)...);
+			static std::future<std::invoke_result_t<F, Args...>> SubmitWorkerTask(F&& f, Args&&... args, bool hp = false) {
+				using ReturnType = std::invoke_result_t<F, Args...>;
+
+				auto task = std::make_shared<std::packaged_task<ReturnType()>>(
+					std::bind(std::forward<F>(f), std::forward<Args>(args)...)
+				);
+
+				std::future<ReturnType> res = task->get_future();
+
+				if (hp) {
+					Threading::TbbContext::GetHighPriorityArena().enqueue([task]{ (*task)(); });
+				} else {
+					Threading::TbbContext::GetLowPriorityArena().enqueue([task]{ (*task)(); });
+				}
+
+				return res;
+			}
+
+			/*
+			using ReturnType = std::invoke_result_t<F, Args...>;
+
+			auto task = std::make_shared<std::packaged_task<ReturnType()>>(
+				std::bind(std::forward<F>(f), std::forward<Args>(args)...)
+			);
+
+			std::future<ReturnType> res = task->get_future();
+
+			if (highPriority) {
+				Threading::TbbContext::GetHighPriorityArena().enqueue([task]{ (*task)(); });
+			} else {
+				Threading::TbbContext::GetLowPriorityArena().enqueue([task]{ (*task)(); });
+			}
+
+			return res;
+			*/
+
+			/**
+			 * @brief Submits a task to be executed on the normal priority worker arena.
+			 * @details It is safe to call this function from any thread.
+			 * @tparam F Auto deduced callable type.
+			 * @tparam Args Auto deduced callable argument types.
+			 * @param f Task callable, no specific signature required.
+			 * @param args Arguments that will be passed to the callable task upon execution.
+			 * @return Future that will hold the result of invoke result of the passed callable.
+			 */
+			template <class F, class... Args>
+			static std::future<std::invoke_result_t<F, Args...>> SubmitWorkerTaskNormal(F&& f, Args&&... args) {
+				using ReturnType = std::invoke_result_t<F, Args...>;
+
+				auto task = std::make_shared<std::packaged_task<ReturnType()>>(
+					std::bind(std::forward<F>(f), std::forward<Args>(args)...)
+				);
+
+				std::future<ReturnType> res = task->get_future();
+
+				Threading::TbbContext::GetNormalPriorityArena().enqueue([task]{ (*task)(); });
+
+				return res;
 			}
 
 			/**
@@ -154,8 +210,6 @@ namespace Cori {
 			Threading::ThreadPool m_WorkerPool;
 
 			GameTimer m_GameTimer;
-
-			FramePacer m_FramePacer;
 
 			uint64_t m_FrameStartHostTime{ 0 };
 

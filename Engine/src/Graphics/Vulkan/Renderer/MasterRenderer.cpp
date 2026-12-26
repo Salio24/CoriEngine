@@ -3,14 +3,27 @@
 #include "Graphics/Vulkan/VulkanTextureManager.hpp"
 #include "FrameData.hpp"
 #include "Core/Threading/CpuTopology.hpp"
+#include "Graphics/Vulkan/FrameScheduler.hpp"
+#include "Profiling/PerfSampler.hpp"
+
+#include "Bench/ContainerLoad.hpp"
+#include "Bench/GPUBurn.hpp"
 
 namespace Cori {
 	namespace Graphics {
 		void MasterRenderer::RtTask() {
 			SetThreadName("Render");
-			if (Threading::CpuTopology::ShouldBind()) {
+			if (const char* cpus = std::getenv("CORI_RT_CPUS")) {
+				Threading::CpuTopology::BindCurrentThreadToCpuList(cpus);
+			} else if (Threading::CpuTopology::ShouldBind()) {
 				Threading::CpuTopology::BindCurrentThreadToDomain(Threading::CpuTopology::PreferredDomain());
 			}
+
+			if (g_RendererConfig.RenderThreadFifo != 0) {
+				Threading::CpuTopology::SetCurrentThreadFifo("Render", g_RendererConfig.RenderThreadFifo);
+			}
+
+			Profiling::PerfSampler::Init();
 
 			RenderThreadCommandQueue::SetExecuterThreadId(std::this_thread::get_id());
 
@@ -49,7 +62,10 @@ namespace Cori {
 					continue;
 				}
 
-				RenderThreadWakeup::WaitChanged(wakeBefore);
+				{
+					CORI_PROFILE_SCOPE("Render thread idle (no frame data, no RTCQ work)");
+					RenderThreadWakeup::WaitChanged(wakeBefore);
+				}
 			}
 		}
 
@@ -64,8 +80,6 @@ namespace Cori {
 			if (RenderThreadCommandQueue::DrainedCount() < frameData->rtcqWatermark) {
 				return false;
 			}
-
-			VulkanPresentTiming::ThrottlePresentQueue();
 
 			m_ReadyRing.Pop();
 
@@ -93,17 +107,8 @@ namespace Cori {
 			ImGuiRenderer::ProcessTexQueueRequests();
 			VulkanTextureManager::ProcessImGuiBindingRequests();
 
-			FrameLatencyStamps latencyStamps{};
-			const FrameLatencyStamps& sceneStamps = frameData->latencyStamps;
-			const RendererSettings settings = frameData->settings;
-
-			if (sceneStamps.inputTimestampSdl != 0) {
-				latencyStamps.inputTimestampSdl = sceneStamps.inputTimestampSdl;
-			}
-
-			if (sceneStamps.frameStartHost != 0) {
-				latencyStamps.frameStartHost = sceneStamps.frameStartHost;
-			}
+			const RendererSettings settings = frameData->settings.r;
+			VulkanEngine::SetFrameSettings(frameData->settings);
 
 			SceneRendererHandle requestedHandle = m_MainRenderer.load(std::memory_order_acquire);
 			Mode mode = m_CurrentMode.load(std::memory_order_acquire);
@@ -116,6 +121,8 @@ namespace Cori {
 			uint32_t emptySceneCount = 0;
 
 			VulkanEngine::Get().CPUFrameStart();
+
+
 			for (uint32_t i = 0; i < participantCount; i++) {
 				SceneRenderer* ptr = participants[i].ptr;
 				participants[i].context = ptr->Stage1(settings);
@@ -127,6 +134,7 @@ namespace Cori {
 
 			auto& frameInfo = VulkanEngine::Get().GPUFrameBegin();
 
+
 			for (auto& renderer : m_SceneRenderers) {
 				SceneRenderer* ptr = renderer.load(std::memory_order_acquire);
 				if (ptr) {
@@ -137,7 +145,6 @@ namespace Cori {
 			if (settings.Wireframe) {
 				frameInfo.m_CommandBuffer.setLineWidth(settings.WireframeLineWidth);
 				frameInfo.m_CommandBuffer.setPolygonModeEXT(vk::PolygonMode::eLine);
-
 			}
 
 			if (participantCount != 0 && !frameInfo.m_SkippedFrame) {
@@ -145,6 +152,7 @@ namespace Cori {
 			}
 
 			if (!frameInfo.m_SkippedFrame) {
+				Bench::GPUBurn::Record(frameInfo.m_CommandBuffer);
 				InitializeFreshPRTs(frameInfo.m_CommandBuffer);
 
 				for (uint32_t i = 0; i < participantCount; i++) {
@@ -156,6 +164,21 @@ namespace Cori {
 				}
 
 				VulkanEngine::Get().GPUFrameMiddlePointSync();
+				uint32_t writesTicket = FrameScheduler::SetFrameUsage(frameData->settings.load.KiB != 0 ? FrameUseBits::eDramLink : FrameUseBits::eNone);
+				if (frameData->settings.load.KiB != 0) {
+					Bench::ContainerLoad::Write(frameData->settings.load);
+				}
+
+				uint32_t syncTicket = FrameScheduler::SetFrameUsage(FrameUseBits::ePCIeLink);
+				FrameScheduler::LiftFrameUsage(writesTicket);
+				{
+					CORI_PROFILE_SCOPE("Container gathers");
+					VulkanContainerSync::RunGathers();
+				}
+				FrameScheduler::LiftFrameUsage(syncTicket);
+				VulkanVirtualBufferAllocator::SubmitCopies(frameInfo.m_CommandBuffer);
+				VulkanContainerSync::RunCopies(frameInfo.m_CommandBuffer);
+				VulkanContainerSync::RunScatterDispatches(frameInfo.m_CommandBuffer);
 
 				for (uint32_t i = 0; i < participantCount; i++) {
 					if (!participants[i].context) {
@@ -201,7 +224,7 @@ namespace Cori {
 
 			ImGuiRenderer::RecycleSnapshot();
 
-			VulkanEngine::Get().GPUFrameEnd(latencyStamps);
+			VulkanEngine::Get().GPUFrameEnd();
 
 			frameData->Clear();
 			m_RecycleRing.Emplace(frameData);
@@ -275,10 +298,9 @@ namespace Cori {
 			CORI_CORE_ASSERT(m_BuildingFrame->participantCount <= s_MaxSceneRendererCount, "More participants than there are scene renderer slots.");
 		}
 
-		void MasterRenderer::EndFrame(const FrameLatencyStamps& latencyStamps, const RendererSettings& settings) {
+		void MasterRenderer::EndFrame(const FrameSettings& settings) {
 			CORI_CORE_ASSERT(m_BuildingFrame, "MasterRenderer::EndFrame was called without a matching BeginFrame.");
 
-			m_BuildingFrame->latencyStamps = latencyStamps;
 			m_BuildingFrame->settings = settings;
 			m_BuildingFrame->rtcqWatermark = RenderThreadCommandQueue::CurrentPushCount();
 
@@ -299,6 +321,8 @@ namespace Cori {
 				delete renderer.load(std::memory_order_relaxed);
 			}
 
+			Bench::ContainerLoad::Shutdown();
+			Bench::GPUBurn::Shutdown();
 		}
 
 		void MasterRenderer::ExitThreadedMode() {

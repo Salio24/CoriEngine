@@ -1,0 +1,20 @@
+{
+    "Metadata": {
+        "assetTypename": "Material",
+        "assetType": "eSecondary",
+        "assetDeletionPolicy": "eRefCounted"
+    },
+    "AssetData": {
+        "materialData": {
+            "colorFactor": [
+                1.0,
+                1.0,
+                1.0,
+                1.0
+            ],
+            "albedoTexture": "assets://StreamTest/TestTex_4k_07/textures/TestTex_01_Albedo.json",
+            "albedoSampler": "SponzaRepeat"
+        },
+        "shaderEffect": "assets://Sponza/effects/Sponza_Effect_01.json"
+    }
+}

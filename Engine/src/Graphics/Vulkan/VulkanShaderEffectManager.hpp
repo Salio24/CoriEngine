@@ -6,6 +6,7 @@
 #include "VulkanFlagsGlaze.hpp"
 #include "Core/DataStructures/SequentialStorage.hpp"
 #include "Core/DataStructures/SparseFlatSlotMap.hpp"
+#include "VulkanUploadSubsystem.hpp"
 
 namespace Cori {
 	namespace Graphics {

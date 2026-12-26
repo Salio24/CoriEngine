@@ -144,7 +144,7 @@ namespace Cori {
 						else if (std::holds_alternative<Internal::VirtualBufferResourceData>(node.resourceData)) {
 							auto& data = std::get<Internal::VirtualBufferResourceData>(node.resourceData);
 
-							data.virtualBuffer = VulkanVirtualBufferAllocator::CreateVirtualScratchBuffer(data.createInfo.size, data.createInfo.alignment, dstFrameInFlight, data.createInfo.name);
+							data.virtualBuffer = VulkanVirtualBufferAllocator::CreateVirtualScratchBuffer(data.createInfo.size, data.createInfo.alignment, data.createInfo.name);
 						}
 					}
 				}

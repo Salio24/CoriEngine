@@ -38,7 +38,7 @@ namespace Cori {
 				m_Stop = true;
 			}
 			m_Condition.notify_all();
-			for (std::thread& worker : m_Workers) {
+			for (std::jthread& worker : m_Workers) {
 				worker.join();
 			}
 		}
@@ -52,7 +52,7 @@ namespace Cori {
 				m_Stop = true;
 			}
 			m_Condition.notify_all();
-			for (std::thread& worker : m_Workers) {
+			for (std::jthread& worker : m_Workers) {
 				worker.join();
 			}
 		}

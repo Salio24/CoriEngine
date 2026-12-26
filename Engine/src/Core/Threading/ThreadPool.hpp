@@ -52,7 +52,7 @@ namespace Cori {
 				}
 
 			private:
-				std::vector<std::thread> m_Workers;
+				std::vector<std::jthread> m_Workers;
 				std::queue<std::function<void()>> m_Tasks;
 				std::mutex m_QueueMutex;
 				std::condition_variable m_Condition;

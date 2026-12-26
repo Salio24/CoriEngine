@@ -19,7 +19,7 @@ namespace Cori {
 		 * @note Fixed capacity because std::string_view is not a structural type and so cannot live in an annotation.
 		 */
 		struct Desc {
-			static constexpr uint64_t s_Capacity{ 160 };
+			static constexpr uint64_t s_Capacity{ 240 };
 
 			char m_Text[s_Capacity]{};
 

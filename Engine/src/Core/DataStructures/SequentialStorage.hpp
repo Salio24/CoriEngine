@@ -17,7 +17,6 @@ namespace Cori {
 			storage.ReallocateNonReporting(count);
 			storage.ReportChange(byteOffset, byteSize);
 			storage.PoisonRange(count, count);
-			storage.Sync();
 		} && std::constructible_from<S, typename S::SizeType> && std::movable<S>;
 
 		template<typename T, typename Allocator = std::allocator<T>>

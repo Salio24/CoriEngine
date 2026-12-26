@@ -1,6 +1,5 @@
 #pragma once
 #include "VulkanEngine.hpp"
-#include "VulkanUploadSubsystem.hpp"
 
 namespace Cori {
 	namespace Graphics {
@@ -32,9 +31,7 @@ namespace Cori {
 				return s_MaxSamplers;
 			}
 
-			static void Sync() {
-				Get().m_DescriptorBuffer.Sync();
-			}
+			static void Sync();
 
 			static void UpdateSamplerDescriptor(const uint32_t slot, const vk::Sampler sampler);
 
@@ -56,8 +53,6 @@ namespace Cori {
 
 			static constexpr uint16_t s_MaxTextures{ 1 * 1024 };
 			static constexpr uint16_t s_MaxSamplers{ 1 * 1024 };
-
-			VulkanDynamicVector<Byte> m_DescriptorBuffer{ QueueUsageFlagBits::eGraphics, vk::BufferUsageFlagBits::eSamplerDescriptorBufferEXT | vk::BufferUsageFlagBits::eResourceDescriptorBufferEXT | vk::BufferUsageFlagBits::eShaderDeviceAddress, "Global Descriptor Buffer" };
 
 			static std::unique_ptr<VulkanGlobalLayoutManager> s_Instance;
 		};

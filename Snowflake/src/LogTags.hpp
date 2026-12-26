@@ -13,6 +13,8 @@ namespace Snowflake {
 			static inline Cori::LogTag Inspector{ "Inspector", &Self };
 
 			static inline Cori::LogTag Viewport{ "Viewport", &Self };
+
+			static inline Cori::LogTag StreamTest{ "Stream Test", &Self };
 		};
 	};
 }

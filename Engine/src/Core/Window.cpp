@@ -253,6 +253,7 @@ namespace Cori {
 
 						break;
 					}
+				case SDL_EVENT_QUIT:
 				case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 					{
 						WindowCloseEvent closeEvent;

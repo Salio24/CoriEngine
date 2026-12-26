@@ -166,7 +166,7 @@ namespace Cori {
 			CORI_PROFILER_ZONE_TEXT_FP(Cori::ProfileParts::RenderingAssets, "Handle=[%u, %u] gen=%u id=%llu", handle.GetIndex(), handle.GetVersion(), gen, static_cast<unsigned long long>(id));
 			CORI_PROFILER_MSG_CFP(Cori::ProfileParts::RenderingAssets, Cori::ProfileColors::Load, "%s Handle=[%u, %u] LOAD requested (gen=%u) (id=%llu)", CORI_CLEAN_TYPE_NAME(ComputeShader), handle.GetIndex(), handle.GetVersion(), gen, static_cast<unsigned long long>(id));
 
-			auto future = Core::Application::SubmitWorkerTask([path = std::move(path), name = std::move(name), handle, id, gen, vectorKey]() mutable -> WorkerPayloadCompute {
+			auto future = Core::Application::SubmitWorkerTaskNormal([path = std::move(path), name = std::move(name), handle, id, gen, vectorKey]() mutable -> WorkerPayloadCompute {
 				CORI_PROFILE_SCOPE_CP(Cori::ProfileParts::RenderingAssets, "Worker Task: Compute shader parse/spv read/creation", Cori::ProfileColors::Worker);
 				CORI_PROFILER_ZONE_TEXT_FP(Cori::ProfileParts::RenderingAssets, "Handle=[%u, %u] gen=%u path=%s", handle.GetIndex(), handle.GetVersion(), gen, path.string().c_str());
 				CORI_PROFILER_MSG_SCFP(Cori::ProfileParts::RenderingAssets, Cori::eDebug, Cori::ProfileColors::Worker, "%s Handle=[%u, %u] worker begin (parse/spv read/create), (gen=%u) (id=%llu)", CORI_CLEAN_TYPE_NAME(ComputeShader), handle.GetIndex(), handle.GetVersion(), gen, static_cast<unsigned long long>(id));

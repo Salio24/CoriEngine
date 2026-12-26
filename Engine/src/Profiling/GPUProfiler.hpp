@@ -73,5 +73,14 @@ namespace Cori {
 		inline constexpr uint32_t GPUTransfer = 0x108848; // dk green - streaming line copy
 		inline constexpr uint32_t GPUBarrier  = 0x986018; // brown    - barriers / layout transitions
 		inline constexpr uint32_t GPUSync     = 0x585858; // dk grey  - per-frame sync pumps
+
+		inline constexpr uint32_t GPURingOwn           = 0x3C8CC8; // blue     - our job on a hardware ring
+		inline constexpr uint32_t GPURingOwnKernel     = 0x8C64C8; // violet   - kernel job on our behalf (VM update, clear, move)
+		inline constexpr uint32_t GPURingForeign       = 0x707070; // grey     - another process's job
+		inline constexpr uint32_t GPURingForeignKernel = 0x505050; // dk grey  - kernel job on another process's behalf
+		inline constexpr uint32_t GPURingBlocked       = 0xE0A020; // amber    - our job held back by another job's fence
+		inline constexpr uint32_t GPURingBlockedByOwn  = 0xC040C0; // magenta  - another process's job held back by ours
+		inline constexpr uint32_t GPUBufferMove        = 0xD04030; // red      - buffer migrated between VRAM / GTT / system
+		inline constexpr uint32_t GPUThrottle          = 0xF07020; // orange   - SMU throttler state changed
 	}
 }

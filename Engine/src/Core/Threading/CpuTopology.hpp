@@ -20,6 +20,12 @@ namespace Cori {
 
 			static bool BindCurrentThreadToDomain(uint32_t domain);
 
+			static bool BindCurrentThreadOutsideDomain(const uint32_t domain);
+
+			static bool BindCurrentThreadToCpuList(const char* cpus, const bool quiet = false);
+
+			static bool SetCurrentThreadFifo(const std::string_view threadName, const uint32_t priority);
+
 			[[nodiscard]] static uint32_t CurrentCpu();
 
 			[[nodiscard]] static std::string DescribeTopology();

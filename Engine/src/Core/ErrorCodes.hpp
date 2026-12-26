@@ -7,15 +7,21 @@ namespace Cori {
 		eTimeout,
 		eInvalidData,
 		eInvalidHandle,
+		eInvalidParams,
 		eUninitializedAssetRef,
 		eInvalidObject,
 		eObjectDoesNotExist,
 		eObjectAlreadyExists,
 		eImmutableObject,
 		eFailedToOpenFile,
+		eFileReadFailed,
 		eParseFailure,
 		eCreationFailure,
-		eRedundantCall
+		eRedundantCall,
+		eCorruptData,
+		eOperationFailed,
+		eUnsupported,
+		eOutOfBounds
 	};
 
 	inline constexpr std::string_view to_string(ErrorCode code) {

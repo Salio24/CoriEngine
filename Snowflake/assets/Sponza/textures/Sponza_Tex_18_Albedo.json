@@ -5,6 +5,6 @@
         "assetDeletionPolicy": "eRefCounted"
     },
     "AssetData": {
-        "image": "Sponza_Tex_18_Albedo.png"
+        "image": "Sponza_Tex_18_Albedo.bc3.lz4.ctex"
     }
 }

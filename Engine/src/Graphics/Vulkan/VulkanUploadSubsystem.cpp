@@ -1,5 +1,5 @@
 #include "VulkanUploadSubsystem.hpp"
-
+#include "Graphics/RendererSettings.hpp"
 
 namespace Cori {
 	namespace Graphics {
@@ -20,32 +20,65 @@ namespace Cori {
 		}
 
 		VulkanVirtualBufferAllocator::VulkanVirtualBufferAllocator() {
-			vk::BufferCreateInfo arenaBufferInfo {
-				.size = UPLOAD_ARENA_SIZE,
-				.usage = HEAP_USAGE_FLAGS,
-				.sharingMode = vk::SharingMode::eExclusive
+			auto AllocateInBAR = [&] -> bool {
+				vk::BufferCreateInfo arenaBufferInfo {
+					.size = UPLOAD_ARENA_SIZE,
+					.usage = HEAP_USAGE_FLAGS,
+					.sharingMode = vk::SharingMode::eExclusive
+				};
+
+				vma::AllocationCreateInfo arenaAllocInfo {
+					.flags = vma::AllocationCreateFlagBits::eHostAccessSequentialWrite | vma::AllocationCreateFlagBits::eHostAccessAllowTransferInstead | vma::AllocationCreateFlagBits::eMapped,
+					.usage = vma::MemoryUsage::eAuto,
+					.requiredFlags = vk::MemoryPropertyFlagBits::eDeviceLocal
+				};
+
+				VulkanBuffer::CreateInfo arenaCreateInfo {
+					.bufferCreateInfo = &arenaBufferInfo,
+					.allocationCreateInfo = &arenaAllocInfo,
+					.name = "Virtual Buffer Allocator's GPU side arena heap"
+				};
+
+				VulkanBuffer arena = VulkanBuffer::Create(arenaCreateInfo);
+				vk::MemoryPropertyFlags arenaMemoryFlags = VulkanEngine::GetAllocator().getAllocationMemoryProperties(arena.m_Allocation);
+
+				if (arenaMemoryFlags & vk::MemoryPropertyFlagBits::eHostVisible) {
+					m_UploadArenaType = UploadArenaType::eBAR;
+					m_UploadArenaHeap = arena;
+					m_UploadArenaBDA = arena.GetBDA();
+					std::memset(VulkanEngine::GetAllocator().getAllocationInfo(arena.m_Allocation).pMappedData, 0, UPLOAD_ARENA_SIZE);
+					return true;
+				}
+
+				arena.Destroy();
+				return false;
 			};
 
-			vma::AllocationCreateInfo arenaAllocInfo {
-				.flags = vma::AllocationCreateFlagBits::eHostAccessSequentialWrite | vma::AllocationCreateFlagBits::eHostAccessAllowTransferInstead | vma::AllocationCreateFlagBits::eMapped,
-				.usage = vma::MemoryUsage::eAuto,
-				.requiredFlags = vk::MemoryPropertyFlagBits::eDeviceLocal
-			};
+			auto AllocateStaging = [&] {
+				vk::BufferCreateInfo arenaBufferInfo {
+					.size = UPLOAD_ARENA_SIZE,
+					.usage = HEAP_USAGE_FLAGS,
+					.sharingMode = vk::SharingMode::eExclusive
+				};
 
-			VulkanBuffer::CreateInfo arenaCreateInfo {
-				.bufferCreateInfo = &arenaBufferInfo,
-				.allocationCreateInfo = &arenaAllocInfo,
-				.name = "Virtual Buffer Allocator's GPU side arena heap"
-			};
+				vk::BufferCreateInfo cpuArenaBufferInfo {
+					.size = UPLOAD_ARENA_SIZE,
+					.usage = vk::BufferUsageFlagBits::eTransferSrc,
+					.sharingMode = vk::SharingMode::eExclusive
+				};
 
-			VulkanBuffer arena = VulkanBuffer::Create(arenaCreateInfo);
+				vma::AllocationCreateInfo arenaAllocInfo {
+					.flags = vma::AllocationCreateFlagBits::eDedicatedMemory,
+					.usage = vma::MemoryUsage::eAuto
+				};
 
-			vk::MemoryPropertyFlags arenaMemoryFlags = VulkanEngine::GetAllocator().getAllocationMemoryProperties(arena.m_Allocation);
-			if (arenaMemoryFlags & vk::MemoryPropertyFlagBits::eHostVisible) {
-				m_UploadArenaType = UploadArenaType::BAR;
-				m_UploadArenaHeap = arena;
-			} else {
-				CORI_CORE_WARN_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self, Logger::Tags::Graphics::Vulkan::VirtualBufferAllocator }, "Failed to allocate frame upload arena on BAR, using staging buffer fallback, there might be a very slight performance hit.");
+				VulkanBuffer::CreateInfo arenaCreateInfo {
+					.bufferCreateInfo = &arenaBufferInfo,
+					.allocationCreateInfo = &arenaAllocInfo,
+					.name = "Virtual Buffer Allocator's GPU side arena heap"
+				};
+
+				VulkanBuffer arena = VulkanBuffer::Create(arenaCreateInfo);
 
 				vma::AllocationCreateInfo cpuArenaAllocInfo {
 					.flags = vma::AllocationCreateFlagBits::eHostAccessSequentialWrite | vma::AllocationCreateFlagBits::eMapped,
@@ -53,7 +86,7 @@ namespace Cori {
 				};
 
 				VulkanBuffer::CreateInfo cpuArenaCreateInfo {
-					.bufferCreateInfo = &arenaBufferInfo,
+					.bufferCreateInfo = &cpuArenaBufferInfo,
 					.allocationCreateInfo = &cpuArenaAllocInfo,
 					.name = "Virtual Buffer Allocator's CPU side arena heap"
 				};
@@ -61,13 +94,26 @@ namespace Cori {
 				VulkanBuffer cpuArena = VulkanBuffer::Create(cpuArenaCreateInfo);
 				m_UploadArenaHeap = std::make_pair(arena, cpuArena);
 
-				m_UploadArenaType = UploadArenaType::STAGING;
+				std::memset(VulkanEngine::GetAllocator().getAllocationInfo(cpuArena.m_Allocation).pMappedData, 0, UPLOAD_ARENA_SIZE);
+
+				m_UploadArenaBDA = arena.GetBDA();
+
+				m_UploadArenaType = UploadArenaType::eStaging;
 
 				VulkanVirtualBuffer::s_UploadListener = std::bind(&VulkanVirtualBufferAllocator::ProcessUpload, this, std::placeholders::_1);
 
-				m_CopyRegions.reserve(32);
+				m_CopyRegions.reserve(256);
+			};
+
+			if (g_GraphicsMemoryConfig.ForceStagingUploadArenaMode) {
+				AllocateStaging();
+			} else {
+				bool barSuccess = AllocateInBAR();
+				if (!barSuccess) {
+					CORI_CORE_WARN_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self, Logger::Tags::Graphics::Vulkan::VirtualBufferAllocator }, "Failed to allocate upload arena in BAR, using staging fallback.");
+					AllocateStaging();
+				}
 			}
-			m_UploadArenaBDA = arena.GetBDA();
 
 			vma::VirtualBlockCreateInfo uploadArenaVirtualBlockCreateInfo {
 				.size = UPLOAD_ARENA_SIZE,
@@ -104,13 +150,11 @@ namespace Cori {
 				.flags = vma::VirtualBlockCreateFlagBits::eLinearAlgorithm
 			};
 
-			auto [result_, vBlock_] = vma::createVirtualBlock(scratchVirtualBlockCreateInfo);
-			CORI_CORE_ASSERT(result_ == vk::Result::eSuccess, "Failed to create VulkanVirtualBufferAllocator's GPU scratch vma virtual block. Error: {}", vk::to_string(result_));
-			m_GPUScratchBlock = vBlock_;
+			auto [result__, vBlock__] = vma::createVirtualBlock(scratchVirtualBlockCreateInfo);
+			CORI_CORE_ASSERT(result__ == vk::Result::eSuccess, "Failed to create VulkanVirtualBufferAllocator's GPU scratch vma virtual block. Error: {}", vk::to_string(result__));
+			m_GPUScratchBlock = vBlock__;
 
-			for (auto& vec : m_GPUScratchVirtualAllocations) {
-				vec.reserve(16);
-			}
+			m_GPUScratchVirtualAllocations.reserve(16);
 
 			for (auto& vec : m_UploadVirtualAllocations) {
 				vec.reserve(16);
@@ -120,12 +164,19 @@ namespace Cori {
 		VulkanVirtualBufferAllocator::~VulkanVirtualBufferAllocator() {
 			DeletionQueue::PushBuffer(m_GPUScratchHeap);
 
-			if (std::holds_alternative<VulkanBuffer>(m_UploadArenaHeap)) {
-				DeletionQueue::PushBuffer(std::get<VulkanBuffer>(m_UploadArenaHeap));
-			} else {
-				auto [gpuArena, cpuArena] = std::get<std::pair<VulkanBuffer, VulkanBuffer>>(m_UploadArenaHeap);
-				DeletionQueue::PushBuffer(gpuArena);
-				DeletionQueue::PushBuffer(cpuArena);
+			switch (m_UploadArenaType) {
+			case UploadArenaType::eBAR:
+				{
+					DeletionQueue::PushBuffer(std::get<VulkanBuffer>(m_UploadArenaHeap));
+					break;
+				}
+			case UploadArenaType::eStaging:
+				{
+					auto [gpuArena, cpuArena] = std::get<std::pair<VulkanBuffer, VulkanBuffer>>(m_UploadArenaHeap);
+					DeletionQueue::PushBuffer(gpuArena);
+					DeletionQueue::PushBuffer(cpuArena);
+					break;
+				}
 			}
 
 			m_GPUScratchBlock.clearVirtualBlock();
@@ -154,14 +205,22 @@ namespace Cori {
 			VulkanVirtualBuffer virtBuff;
 			virtBuff.m_StartOffset = offset;
 			virtBuff.m_Size = size;
-			if (std::holds_alternative<VulkanBuffer>(Get().m_UploadArenaHeap)) {
-				auto heap = std::get<VulkanBuffer>(Get().m_UploadArenaHeap);
-				virtBuff.m_Heap = heap.m_Buffer;
-				virtBuff.m_Alloc = heap.m_Allocation;
-			} else {
-				auto cpuHeap = std::get<std::pair<VulkanBuffer, VulkanBuffer>>(Get().m_UploadArenaHeap).second;
-				virtBuff.m_Heap = cpuHeap.m_Buffer;
-				virtBuff.m_Alloc = cpuHeap.m_Allocation;
+
+			switch (Get().m_UploadArenaType) {
+			case UploadArenaType::eBAR:
+				{
+					auto heap = std::get<VulkanBuffer>(Get().m_UploadArenaHeap);
+					virtBuff.m_Heap = heap.m_Buffer;
+					virtBuff.m_Alloc = heap.m_Allocation;
+					break;
+				}
+			case UploadArenaType::eStaging:
+				{
+					auto cpuHeap = std::get<std::pair<VulkanBuffer, VulkanBuffer>>(Get().m_UploadArenaHeap).second;
+					virtBuff.m_Heap = cpuHeap.m_Buffer;
+					virtBuff.m_Alloc = cpuHeap.m_Allocation;
+					break;
+				}
 			}
 
 			virtBuff.m_StartBDA = Get().m_UploadArenaBDA + virtBuff.m_StartOffset;
@@ -173,7 +232,7 @@ namespace Cori {
 			return virtBuff;
 		}
 
-		VulkanVirtualBuffer VulkanVirtualBufferAllocator::CreateVirtualScratchBuffer(uint64_t size, const uint64_t alignment, const uint32_t dstFrameInFlight, const char* name) {
+		VulkanVirtualBuffer VulkanVirtualBufferAllocator::CreateVirtualScratchBuffer(uint64_t size, const uint64_t alignment, const char* name) {
 			CORI_PROFILE_FUNCTION();
 
 			size = Math::AlignUp(size, alignment);
@@ -187,7 +246,7 @@ namespace Cori {
 			auto [result, alloc] = Get().m_GPUScratchBlock.virtualAllocate(allocInfo, &offset);
 			CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Failed to create VulkanVirtualBuffer from GPU scratch heap, likely out of memory. Error: {}", vk::to_string(result));
 
-			Get().m_GPUScratchVirtualAllocations[dstFrameInFlight].emplace_back(alloc);
+			Get().m_GPUScratchVirtualAllocations.emplace_back(alloc);
 
 			VulkanVirtualBuffer virtBuff;
 			virtBuff.m_StartOffset = offset;
@@ -203,21 +262,49 @@ namespace Cori {
 		}
 
 		void VulkanVirtualBufferAllocator::ClearGPUScratchBlock(uint32_t frameInFlight) {
-			for (auto& alloc : Get().m_GPUScratchVirtualAllocations[frameInFlight]) {
-				Get().m_GPUScratchBlock.free(alloc);
-			}
-
-			Get().m_GPUScratchVirtualAllocations[frameInFlight].clear();
+			Get().m_GPUScratchBlock.clearVirtualBlock();
+			Get().m_GPUScratchVirtualAllocations.clear();
 
 			for (auto& alloc : Get().m_UploadVirtualAllocations[frameInFlight]) {
 				Get().m_UploadArenaBlock.free(alloc);
 			}
 
 			Get().m_UploadVirtualAllocations[frameInFlight].clear();
+
+			for (auto& alloc : Get().m_ScatterVirtualAllocations[frameInFlight]) {
+				Get().m_UploadArenaBlock.free(alloc);
+			}
+
+			Get().m_ScatterVirtualAllocations[frameInFlight].clear();
 		}
 
 		void VulkanVirtualBufferAllocator::SubmitCopies(vk::CommandBuffer cmb) {
-			if (Get().m_UploadArenaType == UploadArenaType::STAGING) {
+			constexpr vk::PipelineStageFlags2 stages = vk::PipelineStageFlagBits2::eTransfer | vk::PipelineStageFlagBits2::eDrawIndirect | vk::PipelineStageFlagBits2::eVertexAttributeInput | vk::PipelineStageFlagBits2::eVertexShader | vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader;
+			constexpr vk::AccessFlags2 writes = vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderStorageWrite;
+			constexpr vk::AccessFlags2 reads = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eVertexAttributeRead | vk::AccessFlagBits2::eShaderStorageRead;
+
+			//turns out command buffers do not overlap between different submits on the same queue, so no need to double buffer GPU only buffers (tested 7900gre, rtx 5050, 860m, rtx 4080)
+			//this barrier only ensures formal standart compliance, so that sync validation is happy, doesnt actually sync anything
+			vk::BufferMemoryBarrier2 br{
+				.srcStageMask = stages,
+				.srcAccessMask = writes,
+				.dstStageMask = stages,
+				.dstAccessMask = reads | writes,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.buffer = Get().m_GPUScratchHeap.m_Buffer,
+				.offset = 0,
+				.size = VK_WHOLE_SIZE
+			};
+
+			vk::DependencyInfo depInfo_ {
+				.bufferMemoryBarrierCount = 1,
+				.pBufferMemoryBarriers = &br
+			};
+
+			cmb.pipelineBarrier2(depInfo_);
+
+			if (Get().m_UploadArenaType == UploadArenaType::eStaging) {
 				CORI_VK_LABEL_F(cmb, DebugLabelColors::Upload, "Upload arena staging copies ({} region(s))", Get().m_CopyRegions.size());
 
 				auto [gpu, cpu] = std::get<std::pair<VulkanBuffer, VulkanBuffer>>(Get().m_UploadArenaHeap);
@@ -264,8 +351,8 @@ namespace Cori {
 
 				endBarriers[0].srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
 				endBarriers[0].srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-				endBarriers[0].dstStageMask = vk::PipelineStageFlagBits2::eTopOfPipe;
-				endBarriers[0].dstAccessMask = vk::AccessFlagBits2::eNone;
+				endBarriers[0].dstStageMask = stages;
+				endBarriers[0].dstAccessMask = reads;
 				endBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 				endBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 				endBarriers[0].buffer = gpu.m_Buffer;
@@ -273,9 +360,9 @@ namespace Cori {
 				endBarriers[0].size = VK_WHOLE_SIZE;
 
 				endBarriers[1].srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
-				endBarriers[1].srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
-				endBarriers[1].dstStageMask = vk::PipelineStageFlagBits2::eTopOfPipe;
-				endBarriers[1].dstAccessMask = vk::AccessFlagBits2::eNone;
+				endBarriers[1].srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+				endBarriers[1].dstStageMask = vk::PipelineStageFlagBits2::eHost;
+				endBarriers[1].dstAccessMask = vk::AccessFlagBits2::eHostWrite;
 				endBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 				endBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 				endBarriers[1].buffer = cpu.m_Buffer;
@@ -940,11 +1027,28 @@ namespace Cori {
 						.pSignalSemaphores = &Get().m_TimelineSemaphore
 					};
 
+					vk::SemaphoreSubmitInfo ssi{
+						.semaphore = Get().m_TimelineSemaphore,
+						.value = slot.completionTicket,
+						.stageMask = vk::PipelineStageFlagBits2::eAllCommands
+					};
+
+					vk::CommandBufferSubmitInfo cbsi{
+						.commandBuffer = slot.primaryCmb
+					};
+
+					vk::SubmitInfo2 si{
+						.commandBufferInfoCount = 1,
+						.pCommandBufferInfos = &cbsi,
+						.signalSemaphoreInfoCount = 1,
+						.pSignalSemaphoreInfos = &ssi
+					};
+
 					CORI_VK_QUEUE_LABEL_INSERT_F(VulkanEngine::GetTransferQueue(), DebugLabelColors::Transfer, "Submit streaming line ticket {}", slot.completionTicket);
 
-					result = VulkanEngine::GetTransferQueue().submit(1, &submitInfo, nullptr);
+					result = VulkanEngine::SubmitToTransferQueue(si);
 					VulkanDeviceLossDebug::CheckResult(result, "vkQueueSubmit on the transfer queue (VulkanStreamingLine)");
-					CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Transfer queue submission failed in VulkanStreamingLine. Error: {}", vk::to_string(result));
+					CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Failed to submit to transfer queue from VulkanStreamingLine. Error: {}", vk::to_string(result));
 
 					Get().m_BufferBarriersCache.clear();
 					Get().m_AcquireImageBarriersCache.clear();

@@ -48,6 +48,7 @@
 #include <source_location>
 #include <stacktrace>
 #include <cinttypes>
+#include <charconv>
 #include <unistd.h>
 #include <meta>
 

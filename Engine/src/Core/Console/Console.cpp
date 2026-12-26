@@ -38,8 +38,8 @@ namespace {
 	constinit bool s_CheatsEnabled{ true };
 	constinit bool s_ClearRequested{ false };
 
-	std::thread::id& MainThreadId() {
-		static std::thread::id id;
+	std::jthread::id& MainThreadId() {
+		static std::jthread::id id;
 		return id;
 	}
 
@@ -458,7 +458,7 @@ namespace Cori {
 		}
 
 		void Console::AssertMainThread() {
-			CORI_CORE_ASSERT(MainThreadId() == std::thread::id{} || std::this_thread::get_id() == MainThreadId(), "The console was written from a thread other than the one that called Console::Init. Route the call through Application::SubmitMainTask, a settings struct has exactly one writer by design.");
+			CORI_CORE_ASSERT(MainThreadId() == std::jthread::id{} || std::this_thread::get_id() == MainThreadId(), "The console was written from a thread other than the one that called Console::Init. Route the call through Application::SubmitMainTask, a settings struct has exactly one writer by design.");
 		}
 
 		void Console::Init() {

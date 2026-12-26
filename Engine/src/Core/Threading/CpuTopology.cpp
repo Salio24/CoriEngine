@@ -6,6 +6,7 @@
 #include <windows.h>
 #elif defined(__linux__)
 #include <sched.h>
+#include <sys/resource.h>
 #endif
 
 namespace Cori {
@@ -198,6 +199,81 @@ namespace Cori {
 
 			CORI_CORE_INFO_TAGGED({ Logger::Tags::Core::Self }, "Bound thread to LLC domain {} of {} (cpus {}).", domain, state.domains.size(), LlcDomainCpuList(domain));
 			return true;
+		}
+
+		bool CpuTopology::BindCurrentThreadOutsideDomain(const uint32_t domain) {
+			CORI_PROFILE_FUNCTION();
+
+			auto& state = Get();
+			if (!state.loaded || domain >= state.domains.size()) {
+				return false;
+			}
+
+			hwloc_bitmap_t cpus = hwloc_bitmap_alloc();
+			hwloc_bitmap_andnot(cpus, state.allowedCpus, state.domains[domain].cpuset);
+			bool bound = !hwloc_bitmap_iszero(cpus) && hwloc_set_cpubind(state.topology, cpus, HWLOC_CPUBIND_THREAD) == 0;
+
+			std::string list;
+			int length = hwloc_bitmap_list_snprintf(nullptr, 0, cpus);
+			if (length > 0) {
+				list.resize(static_cast<size_t>(length));
+				hwloc_bitmap_list_snprintf(list.data(), list.size() + 1, cpus);
+			}
+			hwloc_bitmap_free(cpus);
+
+			if (!bound) {
+				CORI_CORE_WARN_TAGGED({ Logger::Tags::Core::Self }, "Failed to bind thread outside LLC domain {} (cpus {}), leaving placement to the scheduler.", domain, list);
+				return false;
+			}
+
+			CORI_CORE_INFO_TAGGED({ Logger::Tags::Core::Self }, "Bound thread outside LLC domain {} (cpus {}).", domain, list);
+			return true;
+		}
+
+		bool CpuTopology::BindCurrentThreadToCpuList(const char* cpus, const bool quiet /*false*/) {
+			CORI_PROFILE_FUNCTION();
+
+			auto& state = Get();
+			if (!state.loaded) {
+				return false;
+			}
+
+			hwloc_bitmap_t set = hwloc_bitmap_alloc();
+			bool bound = hwloc_bitmap_list_sscanf(set, cpus) == 0 && !hwloc_bitmap_iszero(set) && hwloc_set_cpubind(state.topology, set, HWLOC_CPUBIND_THREAD) == 0;
+			hwloc_bitmap_free(set);
+
+			if (!bound) {
+				CORI_CORE_WARN_TAGGED({ Logger::Tags::Core::Self }, "Failed to bind thread to cpus {}, leaving placement to the scheduler.", cpus);
+				return false;
+			}
+
+			if (!quiet) {
+				CORI_CORE_INFO_TAGGED({ Logger::Tags::Core::Self }, "Bound thread to cpus {} (explicit list).", cpus);
+			}
+			return true;
+		}
+
+		bool CpuTopology::SetCurrentThreadFifo([[maybe_unused]] const std::string_view threadName, [[maybe_unused]] const uint32_t priority) {
+			#if defined(__linux__)
+			rlimit limit{};
+			if (getrlimit(RLIMIT_RTPRIO, &limit) == 0 && limit.rlim_cur < priority && limit.rlim_max >= priority) {
+				limit.rlim_cur = priority;
+				setrlimit(RLIMIT_RTPRIO, &limit);
+			}
+
+			sched_param param{ .sched_priority = static_cast<int>(priority) };
+			if (sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &param) != 0) {
+				int error = errno;
+				getrlimit(RLIMIT_RTPRIO, &limit);
+				CORI_CORE_WARN_TAGGED({ Logger::Tags::Core::Self }, "{} thread scheduler change to SCHED_FIFO priority {} failed: {} (RLIMIT_RTPRIO soft {} hard {}).", threadName, priority, std::strerror(error), limit.rlim_cur, limit.rlim_max);
+				return false;
+			}
+
+			CORI_CORE_INFO_TAGGED({ Logger::Tags::Core::Self }, "{} thread scheduler: SCHED_FIFO priority {}", threadName, priority);
+			return true;
+			#else
+			return false;
+			#endif
 		}
 
 		uint32_t CpuTopology::CurrentCpu() {

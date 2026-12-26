@@ -16,14 +16,12 @@ namespace Cori {
 		};
 
 		struct MasterFrameData {
-			FrameLatencyStamps latencyStamps{};
-			RendererSettings settings{};
+			FrameSettings settings{};
 			std::array<FrameParticipant, s_MaxSceneRendererCount> participants{};
 			uint32_t participantCount{ 0 };
 			uint64_t rtcqWatermark{ 0 };
 
 			void Clear() {
-				latencyStamps = {};
 				settings = {};
 				participantCount = 0;
 				rtcqWatermark = 0;
@@ -62,7 +60,7 @@ namespace Cori {
 
 			void AddParticipant(const SceneRendererHandle handle);
 
-			void EndFrame(const FrameLatencyStamps& latencyStamps, const RendererSettings& settings);
+			void EndFrame(const FrameSettings& settings);
 
 			static void ChangeCompositeMode(const Mode newMode) {
 				Get().m_CurrentMode.store(newMode, std::memory_order_release);
@@ -82,7 +80,7 @@ namespace Cori {
 			friend SceneRenderer;
 			void EnterThreadedMode() {
 				RenderThreadCommandQueue::ClearExecuterThreadId();
-				m_RenderThread = std::thread(&MasterRenderer::RtTask, this);
+				m_RenderThread = std::jthread(&MasterRenderer::RtTask, this);
 			}
 
 			void ExitThreadedMode();
@@ -122,7 +120,7 @@ namespace Cori {
 			std::deque<SceneRendererHandle> m_FreeList;
 			std::mutex m_QueueMutex;
 
-			std::thread m_RenderThread;
+			std::jthread m_RenderThread;
 			std::atomic<bool> m_Running{ true };
 
 			Threading::SPSCRing<MasterFrameData*> m_ReadyRing{ FRAMES_IN_FLIGHT };

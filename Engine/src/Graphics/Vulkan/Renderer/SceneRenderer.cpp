@@ -431,9 +431,8 @@ namespace Cori {
 							.totalBatchCount = maxBatchCount
 						};
 
-					commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(ComputePS), &ps);
-
 					VulkanShaderManager::Bind(cullShader.GetHandle(), commandBuffer);
+					commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(ComputePS), &ps);
 					commandBuffer.dispatch(std::ceil(maxObjectCount / 64.0f), 1, 1);
 				});
 
@@ -460,9 +459,8 @@ namespace Cori {
 							.totalBatchCount = maxBatchCount
 						};
 
-					commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(ComputePS), &ps);
-
 					VulkanShaderManager::Bind(cmgShader.GetHandle(), commandBuffer);
+					commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(ComputePS), &ps);
 					commandBuffer.dispatch(std::ceil(maxBatchCount / 64.0f), 1, 1);
 				});
 
@@ -487,9 +485,8 @@ namespace Cori {
 							.totalBatchCount = maxBatchCount
 						};
 
-					commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(ComputePS), &ps);
-
 					VulkanShaderManager::Bind(compactShader.GetHandle(), commandBuffer);
+					commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(ComputePS), &ps);
 					commandBuffer.dispatch(std::ceil(maxObjectCount / 64.0f), 1, 1);
 				});
 
@@ -604,6 +601,7 @@ namespace Cori {
 									CORI_CORE_ASSERT(pairHandleResult, "Group hold an invalid  shader effect handle.");
 
 									VulkanShaderManager::Bind(pairHandleResult.value().get().GetHandle(), commandBuffer);
+									commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(DrawPS), &ps);
 
 									auto pipelineState = VulkanShaderEffectManager::GetShaderEffectPipelineState(group.m_ShaderEffect).value();
 
@@ -638,9 +636,8 @@ namespace Cori {
 								.uniformData = registry.GetResource(UniformDataBufferHandle).GetBDA()
 							};
 
-						commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(AABBPS), &ps);
-
 						VulkanShaderManager::Bind(aabbShader.GetHandle(), commandBuffer);
+						commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(AABBPS), &ps);
 
 						const PipelineState state{
 								.cullMode = vk::CullModeFlagBits::eNone,
@@ -875,12 +872,11 @@ namespace Cori {
 								.pickResult = registry.GetResource(PickResultBufferHandle).GetBDA()
 							};
 
-						commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(PickPS), &ps);
-
 						VulkanGlobalLayoutManager::BindDescriptorBuffer(commandBuffer);
 						commandBuffer.bindIndexBuffer(VulkanMeshManager::GetIndexBuffer().m_Buffer, 0, vk::IndexType::eUint32);
 
 						VulkanShaderManager::Bind(pickingShader.GetHandle(), commandBuffer);
+						commandBuffer.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(PickPS), &ps);
 
 						const PipelineState state{
 								.cullMode = vk::CullModeFlagBits::eNone,
@@ -1119,7 +1115,7 @@ namespace Cori {
 			m_Batches[batchIndex].IncrementObjectCounter();
 			m_TotalObjectCount++;
 
-			if (handle.GetIndex() >= m_Objects.RawSize()) {
+			if (handle.GetIndex() >= m_Objects.Capacity()) {
 				m_Objects.Reserve(handle.GetIndex() * 2);
 			}
 

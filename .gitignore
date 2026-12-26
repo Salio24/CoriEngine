@@ -2,12 +2,14 @@
 /Obsidian
 
 /.idea
+/.run
 
 # build directories 
 /Engine/bin/*
 /Engine/docs/temp/*
 /Tools/TracyGUI/*
 /Tools/TracyCapture/*
+/Tools/TracyCsvExport/*
 /Tools/internal/*
 /cmake-*
 *__pycache__*
@@ -69,6 +71,8 @@ rmSub.sh
 /Snowflake/bin/Debug/*
 /Snowflake/bin/Release/*
 /Snowflake/bin/RelWithDebInfo/*
+/Snowflake/assets/StreamTest/sets/*
+/Snowflake/assets/StreamTest/set
 /Snowflake/assets/junk/*
 /Snowflake/bin/cmake-build*
 
@@ -77,5 +81,3 @@ rmSub.sh
 
 *.a
 *.so
-
-Tools/profiling-env.sh

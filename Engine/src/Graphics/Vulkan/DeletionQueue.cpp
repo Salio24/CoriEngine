@@ -2,6 +2,22 @@
 #include "VmaLeakLog.hpp"
 #include "backends/imgui_impl_vulkan.h"
 
+namespace {
+	auto handleBlock = [](vma::VirtualBlock block) {
+		if (!block.isVirtualBlockEmpty()) {
+			const vma::Statistics statistics = block.getVirtualBlockStatistics();
+			CORI_CORE_WARN_TAGGED({ Cori::Logger::Tags::Graphics::Self, Cori::Logger::Tags::Graphics::Vulkan::Self, Cori::Logger::Tags::Graphics::Vulkan::DeletionQueue }, "Flushing the deletion queue with {} allocation(s) (this is always 0 for block with linear algorithm) holding {} bytes still live in a vma virtual block, they will be forcibly freed now.", statistics.allocationCount, static_cast<uint64_t>(statistics.allocationBytes));
+		}
+
+		block.clearVirtualBlock();
+
+		block.clearVirtualBlock();
+		block.destroy();
+	};
+
+
+}
+
 namespace Cori {
 	namespace Graphics {
 		std::unique_ptr<DeletionQueue> DeletionQueue::s_Instance{ nullptr };
@@ -39,6 +55,12 @@ namespace Cori {
 
 			Get().m_ImageQueue[Get().m_Counter].clear();
 
+			for (auto pool : Get().m_PoolQueue[Get().m_Counter] | std::views::reverse) {
+				VulkanEngine::GetAllocator().destroyPool(pool);
+			}
+
+			Get().m_PoolQueue[Get().m_Counter].clear();
+
 			for (const auto& [alloc, block, mutex] : Get().m_VirtAllocQueue[Get().m_Counter] | std::views::reverse) {
 				if (mutex) {
 					auto locked = mutex->lock();
@@ -66,14 +88,17 @@ namespace Cori {
 
 			Get().m_ImGuiTextureQueue[Get().m_Counter].clear();
 
-			for (auto& block : Get().m_VirtBlockQueue[Get().m_Counter] | std::views::reverse) {
-				if (!block.isVirtualBlockEmpty()) {
-					const vma::Statistics statistics = block.getVirtualBlockStatistics();
-					CORI_CORE_WARN_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self, Logger::Tags::Graphics::Vulkan::DeletionQueue }, "Deleting vma virtual block, but {} allocation(s) holding {} bytes made from this block are still not freed, they will be forcibly freed now. You should generally free all allocation before deleting a block, not doing that can lead to a crash under certain circumstances (e.g., freeing a virtual allocation after the block was deleted via deletion queue in the next frame).", statistics.allocationCount, static_cast<uint64_t>(statistics.allocationBytes));
-					block.clearVirtualBlock();
+			for (auto [block, mutex] : Get().m_VirtBlockQueue[Get().m_Counter] | std::views::reverse) {
+				if (mutex) {
+					auto locked = mutex->lock();
+					if (locked) {
+						std::unique_lock lk(*locked);
+						handleBlock(block);
+						continue;
+					}
 				}
 
-				block.destroy();
+				handleBlock(block);
 			}
 
 			Get().m_VirtBlockQueue[Get().m_Counter].clear();
@@ -111,7 +136,7 @@ namespace Cori {
 					if (mutex) {
 						auto locked = mutex->lock();
 						if (locked) {
-							std::lock_guard lk(*locked);
+							std::unique_lock lk(*locked);
 							block.free(alloc);
 							continue;
 						}
@@ -130,19 +155,28 @@ namespace Cori {
 			}
 
 			for (uint32_t i = 0; i < s_BucketCount; i++) {
-				for (auto& block : m_VirtBlockQueue[i] | std::views::reverse) {
-					if (!block.isVirtualBlockEmpty()) {
-						const vma::Statistics statistics = block.getVirtualBlockStatistics();
-						CORI_CORE_WARN_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self, Logger::Tags::Graphics::Vulkan::DeletionQueue }, "Flushing the deletion queue with {} allocation(s) (this is always 0 for block with linear algorithm) holding {} bytes still live in a vma virtual block, they will be forcibly freed now.", statistics.allocationCount, static_cast<uint64_t>(statistics.allocationBytes));
+				for (auto [block, mutex] : m_VirtBlockQueue[i] | std::views::reverse) {
+					if (mutex) {
+						auto locked = mutex->lock();
+						if (locked) {
+							std::unique_lock lk(*locked);
+							handleBlock(block);
+							continue;
+						}
 					}
 
-					block.clearVirtualBlock();
-
-					block.clearVirtualBlock();
-					block.destroy();
+					handleBlock(block);
 				}
 
 				m_VirtBlockQueue[i].clear();
+			}
+
+			for (uint32_t i = 0; i < s_BucketCount; i++) {
+				for (auto pool : m_PoolQueue[i] | std::views::reverse) {
+					VulkanEngine::GetAllocator().destroyPool(pool);
+				}
+
+				m_PoolQueue[i].clear();
 			}
 		}
 		void DeletionQueue::PushDeleter(std::function<void()>&& deleter, uint32_t delay) {
@@ -165,6 +199,17 @@ namespace Cori {
 			delay = (delay + Get().m_Counter) % s_BucketCount;
 
 			Get().m_BufferQueue[delay].push_back(buffer);
+		}
+
+		void DeletionQueue::PushPool(vma::Pool pool, uint32_t delay) {
+			if (delay >= s_BucketCount) {
+				CORI_CORE_ERROR_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self, Logger::Tags::Graphics::Vulkan::DeletionQueue }, "Delay '{}' provided to PushPool is higher or equal than the total bucket count '{}', it will be clamped.", delay, s_BucketCount);
+				delay = GetMaxDelay();
+			}
+
+			delay = (delay + Get().m_Counter) % s_BucketCount;
+
+			Get().m_PoolQueue[delay].push_back(pool);
 		}
 
 		void DeletionQueue::PushImage(VulkanImage& image, uint32_t delay) {
@@ -200,7 +245,7 @@ namespace Cori {
 			Get().m_VirtAllocQueue[delay].emplace_back(allocation, block, mutex);
 		}
 
-		void DeletionQueue::PushVirtualBlock(vma::VirtualBlock block, uint32_t delay) {
+		void DeletionQueue::PushVirtualBlock(vma::VirtualBlock block, uint32_t delay, const std::optional<std::weak_ptr<std::mutex>>& mutex) {
 			if (delay >= s_BucketCount) {
 				CORI_CORE_ERROR_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self, Logger::Tags::Graphics::Vulkan::DeletionQueue }, "Delay '{}' provided to PushVirtualBlock is higher or equal than the total bucket count '{}', it will be clamped.", delay, s_BucketCount);
 				delay = GetMaxDelay();
@@ -208,7 +253,7 @@ namespace Cori {
 
 			delay = (delay + Get().m_Counter) % s_BucketCount;
 
-			Get().m_VirtBlockQueue[delay].emplace_back(block);
+			Get().m_VirtBlockQueue[delay].emplace_back(block, mutex);
 		}
 
 		void DeletionQueue::PushImGuiTexture(const ImTextureID id, uint32_t delay) {
@@ -227,6 +272,7 @@ namespace Cori {
 				m_Deleters[i].reserve(64);
 				m_BufferQueue[i].reserve(64);
 				m_ImageQueue[i].reserve(64);
+				m_PoolQueue[i].reserve(64);
 				m_VirtAllocQueue[i].reserve(64);
 				m_VirtBlockQueue[i].reserve(64);
 			}

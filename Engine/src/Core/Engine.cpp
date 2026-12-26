@@ -1,6 +1,7 @@
 #include "Engine.hpp"
 #include "Threading/CpuTopology.hpp"
 #include <SDL3_image/SDL_image.h>
+#include "Threading/Tbb.hpp"
 
 namespace Cori {
 	namespace Core {
@@ -9,6 +10,8 @@ namespace Cori {
 				Logger::Init(asyncLogging, fileLogging);
 
 				Threading::CpuTopology::Init();
+
+				Threading::TbbContext::Init();
 
 				CORI_CORE_INFO_TAGGED({ Logger::Tags::Core::Self }, "Starting Cori Engine.");
 
@@ -38,6 +41,8 @@ namespace Cori {
 
 			void Engine::Stop() {
 				SDL_Quit();
+
+				Threading::TbbContext::Shutdown();
 
 				Threading::CpuTopology::Shutdown();
 

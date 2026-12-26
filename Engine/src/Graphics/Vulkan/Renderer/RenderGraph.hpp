@@ -214,12 +214,12 @@ namespace Cori {
 				return *static_cast<const VulkanDynamicVector<T>*>(resourceData);
 			}
 
-			template<typename T>
-			const VulkanFlatSlotMap<T>& GetResource(const GraphResourceHandle<VulkanFlatSlotMap<T>> handle) {
-				auto& node = GetNode(handle);
-				auto resourceData = std::get<Internal::DynamicContainerResourceData>(node.resourceData);
-				return *static_cast<const VulkanFlatSlotMap<T>*>(resourceData);
-			}
+			//template<typename T>
+			//const VulkanFlatSlotMap<T>& GetResource(const GraphResourceHandle<VulkanFlatSlotMap<T>> handle) {
+			//	auto& node = GetNode(handle);
+			//	auto resourceData = std::get<Internal::DynamicContainerResourceData>(node.resourceData);
+			//	return *static_cast<const VulkanFlatSlotMap<T>*>(resourceData);
+			//}
 
 		protected:
 			friend RenderGraph;
@@ -286,8 +286,8 @@ namespace Cori {
 			template<typename T>
 			void Reads([[maybe_unused]] const GraphResourceHandle<VulkanDynamicVector<T>> resource) {}
 
-			template<typename T>
-			void Reads([[maybe_unused]] const GraphResourceHandle<VulkanFlatSlotMap<T>> resource) {}
+			//template<typename T>
+			//void Reads([[maybe_unused]] const GraphResourceHandle<VulkanFlatSlotMap<T>> resource) {}
 
 			void AssignWork(std::function<void(vk::CommandBuffer cmb, RenderGraphResourceRegistry& registry)> work) {
 				m_Work = std::move(work);
@@ -399,15 +399,16 @@ namespace Cori {
 				return static_cast<GraphResourceHandle<VulkanDynamicVector<T>>>(m_ResourceRegistry->AddNode(node));
 			}
 
-			template<typename T, uint16_t REUSE_THRESHOLD = 64, bool ENABLE_VERSIONING = true, Core::IsVersionedHandle HandleT = Core::Handle<T>, typename ConstHandleT = Core::ConstHandle<T>>
-			GraphResourceHandle<VulkanFlatSlotMap<T>> ImportFlatSlotMap(const VulkanFlatSlotMap<T, REUSE_THRESHOLD, ENABLE_VERSIONING, HandleT, ConstHandleT>& vector, const char* name) {
-				Internal::ResourceNode node;
-				node.name = name;
-				node.origin = Internal::ResourceOrigin::Imported;
-				node.resourceData.emplace<Internal::DynamicContainerResourceData>(static_cast<const void*>(&vector));
-
-				return static_cast<GraphResourceHandle<VulkanFlatSlotMap<T>>>(m_ResourceRegistry->AddNode(node));
-			}
+			//TODO: turn into sparce map import later
+			//template<typename T, uint16_t REUSE_THRESHOLD = 64, bool ENABLE_VERSIONING = true, Core::IsVersionedHandle HandleT = Core::Handle<T>, typename ConstHandleT = Core::ConstHandle<T>>
+			//GraphResourceHandle<VulkanFlatSlotMap<T>> ImportFlatSlotMap(const VulkanFlatSlotMap<T, REUSE_THRESHOLD, ENABLE_VERSIONING, HandleT, ConstHandleT>& vector, const char* name) {
+			//	Internal::ResourceNode node;
+			//	node.name = name;
+			//	node.origin = Internal::ResourceOrigin::Imported;
+			//	node.resourceData.emplace<Internal::DynamicContainerResourceData>(static_cast<const void*>(&vector));
+//
+			//	return static_cast<GraphResourceHandle<VulkanFlatSlotMap<T>>>(m_ResourceRegistry->AddNode(node));
+			//}
 
 			GraphResourceHandle<ScratchBufferTag> CreateBuffer(const ScratchBufferCreateInfo& createInfo, const char* name);
 

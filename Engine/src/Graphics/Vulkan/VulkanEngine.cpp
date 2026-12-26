@@ -15,8 +15,13 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 #include "DeletionQueue.hpp"
 #include "VmaLeakLog.hpp"
 #include "DeviceLossDebug/VulkanDeviceLossDebug.hpp"
+#include "Profiling/GPUMetricsSampler.hpp"
+#include "Profiling/PerfSampler.hpp"
+#include "Profiling/GPUSchedulerTrace.hpp"
 #include "Renderer/MasterRenderer.hpp"
 #include "Renderer/ThumbnailAtlas.hpp"
+#include "VulkanContainerSync.hpp"
+#include "VulkanStreamingLine2.hpp"
 
 const std::vector g_ValidationLayers = {
 	"VK_LAYER_KHRONOS_validation"
@@ -118,141 +123,10 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL DebugCallback(vk::DebugUtilsMessageSever
 
 namespace Cori {
 	namespace Graphics {
-		VulkanEngine* VulkanEngine::s_Instance{ nullptr };
-
-		VulkanEngine::VulkanEngine(void* window, const vk::Extent2D swapChainExtent) {
-			s_Instance = this;
-			PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
-			VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
-
-			m_WaitSemaphores.reserve(4);
-
-			m_Window = window;
-			m_ValidationLayers = false;
-				#if defined(DEBUG_BUILD) && !defined(CORI_ENABLE_PROFILING)
-			m_ValidationLayers = g_RendererConfig.ValidationLayers;
-				#endif
-			m_DeviceExtensions.push_back(vk::KHRSwapchainExtensionName);
-			m_DeviceExtensions.push_back(vk::EXTMemoryPriorityExtensionName);
-			m_DeviceExtensions.push_back(vk::EXTMemoryBudgetExtensionName);
-			m_DeviceExtensions.push_back(vk::EXTShaderObjectExtensionName);
-			m_DeviceExtensions.push_back(vk::KHRRobustness2ExtensionName);
-			//m_DeviceExtensions.push_back(vk::KHRPushDescriptorExtensionName);
-			//m_DeviceExtensions.push_back(vk::KHRUnifiedImageLayoutsExtensionName);
-			m_DeviceExtensions.push_back(vk::EXTExtendedDynamicState3ExtensionName);
-			m_DeviceExtensions.push_back(vk::EXTDescriptorBufferExtensionName);
-				#ifdef CORI_ENABLE_PROFILING
-			m_DeviceExtensions.push_back(vk::EXTCalibratedTimestampsExtensionName);
-				#endif
-
-			VulkanDeviceLossDebug::Init();
-			VulkanPresentTiming::RequestExtensions();
-			VulkanPresentTiming::SetPresentQueueDepth(2);
-
-			m_OptionalDeviceExtensions.push_back(vk::EXTDeviceFaultExtensionName);
-
-			if (s_EnableDeviceAddressBindingReport) {
-				m_OptionalDeviceExtensions.push_back(vk::EXTDeviceAddressBindingReportExtensionName);
-			}
-
-			#ifdef CORI_VK_DL_DEBUG_AMD
-			m_OptionalDeviceExtensions.push_back(vk::AMDBufferMarkerExtensionName);
-			#endif
-
-			m_InstanceExtensions.push_back(vk::EXTDebugUtilsExtensionName);
-
-			m_NewWindowSizeX.store(swapChainExtent.width, std::memory_order_relaxed);
-			m_NewWindowSizeY.store(swapChainExtent.height, std::memory_order_relaxed);
-
-			CreateInstance();
-			SetupDebugMessenger();
-			CreateSurface();
-			PickPhysicalDevice();
-			CreateDevice();
-			CreateGPUProfilerContexts();
-			InitializeVMA();
-			CreateSwapChain();
-			CreateCommandPools();
-			CreateCommandBuffer();
-			CreateSyncObjects();
-
-			VulkanDeviceLossDebug::InitDeviceResources();
-
-			ImGuiRenderer::Init(m_Window);
-			VulkanImageViewManager::Init();
-			DeletionQueue::Init();
-			VulkanStreamingLine::Init();
-			VulkanMeshManager::Init();
-			VulkanGlobalLayoutManager::Init();
-			VulkanShaderManager::Init();
-			VulkanTextureManager::Init();
-			VulkanShaderEffectManager::Init();
-			VulkanMaterialSystem::Init();
-			VulkanVirtualBufferAllocator::Init();
-			VulkanDynamicContainerUploadManager::Init();
-			ThumbnailAtlas::Init();
-			MasterRenderer::Init();
-		}
-
-		VulkanEngine::~VulkanEngine() {
-			MasterRenderer::Shutdown();
-
-			auto result = m_Device.waitIdle();
-			VulkanDeviceLossDebug::CheckResult(result, "vkDeviceWaitIdle during VulkanEngine teardown");
-			CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Calling wait idle on device has failed. Error: {}", vk::to_string(result));
-
-			VulkanDynamicContainerUploadManager::Shutdown();
-			VulkanVirtualBufferAllocator::Shutdown();
-			VulkanMaterialSystem::Shutdown();
-			VulkanShaderEffectManager::Shutdown();
-			VulkanTextureManager::Shutdown();
-			VulkanShaderManager::Shutdown();
-			VulkanGlobalLayoutManager::Shutdown();
-			VulkanMeshManager::Shutdown();
-			VulkanStreamingLine::Shutdown();
-			ThumbnailAtlas::Shutdown();
-			DeletionQueue::Shutdown();
-			ImGuiRenderer::Shutdown();
-			VulkanImageViewManager::Shutdown();
-
-			VulkanDeviceLossDebug::Shutdown();
-			VulkanPresentTiming::Shutdown();
-
-			if (m_TransferGPUProfilerContext != m_GraphicsGPUProfilerContext) {
-				CORI_PROFILE_GPU_CONTEXT_DESTROY(m_TransferGPUProfilerContext);
-			}
-			m_TransferGPUProfilerContext = nullptr;
-			CORI_PROFILE_GPU_CONTEXT_DESTROY(m_GraphicsGPUProfilerContext);
-
-			for (auto& semaphore : m_RenderFinishedSemaphores) {
-				m_Device.destroySemaphore(semaphore);
-			}
-
-			for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++ ) {
-				FrameInfo& frameData = m_FrameData[i];
-				m_Device.destroySemaphore(frameData.m_PresentCompleteSemaphore);
-				m_Device.destroyFence(frameData.m_DrawFence);
-				m_Device.freeCommandBuffers(m_GraphicsCommandPool, 1, &frameData.m_CommandBuffer);
-			}
-
-			m_Device.destroyCommandPool(m_GraphicsCommandPool);
-			m_Device.destroyCommandPool(m_TransferCommandPool);
-
-			for (auto& imageView : m_SwapChainImageViews) {
-				m_Device.destroyImageView(imageView);
-			}
-
-			m_Device.destroySwapchainKHR(m_SwapChain);
-			m_Instance.destroySurfaceKHR(m_Surface);
-
-			VmaLeakLog::DumpLiveAllocations("VulkanEngine teardown");
-			m_Allocator.destroy();
-			VmaLeakLog::LogCollectedLeaks("VulkanEngine teardown");
-
-			m_Device.destroy();
-			m_Instance.destroyDebugUtilsMessengerEXT(m_DebugMessenger);
-			m_Instance.destroy();
-			s_Instance = nullptr;
+		bool VulkanEngine::IsDeviceExtensionEnabled(const std::string_view extension) {
+			return std::ranges::any_of(m_EnabledDeviceExtensions, [extension](const char* enabled) {
+				return extension == enabled;
+			});
 		}
 
 		void VulkanEngine::Start(void* window, const vk::Extent2D swapChainExtent) {
@@ -275,6 +149,42 @@ namespace Cori {
 		const std::pair<vk::SharingMode, std::vector<uint32_t>>& VulkanEngine::GetBufferSharingSettings(const QueueUsageFlags usage) {
 			CORI_CORE_ASSERT(Get().m_SharingSettings.contains(static_cast<QueueUsageFlags::MaskType>(usage)), "Incorrect QueueUsageFlags were passed to VulkanEngine::GetBufferSharingSettings.");
 			return Get().m_SharingSettings.at(static_cast<QueueUsageFlags::MaskType>(usage));
+		}
+
+		vk::Result VulkanEngine::SubmitToTransferQueue(vk::ArrayProxy<vk::SubmitInfo2 const> const& infos, vk::Fence fence) {
+			std::unique_lock lk(Get().m_TransferQueueLock);
+			return Get().m_TransferQueue.submit2(infos, fence);
+		}
+
+		void VulkanEngine::AddWaitSemaphore(const vk::Semaphore semaphore, const vk::PipelineStageFlags waitDstStageMask) {
+			for (uint32_t i = 0; i < Get().m_WaitSemaphores.size(); i++) {
+				if (Get().m_WaitSemaphores[i] == semaphore && Get().m_WaitDstStageMasks[i] == waitDstStageMask) {
+					return;
+				}
+			}
+
+			Get().m_WaitSemaphores.emplace_back(semaphore);
+			Get().m_TimelineWaitValues.emplace_back(0);
+			Get().m_WaitDstStageMasks.emplace_back(waitDstStageMask);
+		}
+
+		void VulkanEngine::AddWaitTimelineSemaphore(const vk::Semaphore semaphore, const uint64_t value, const vk::PipelineStageFlags waitDstStageMask) {
+			for (uint32_t i = 0; i < Get().m_WaitSemaphores.size(); i++) {
+				if (Get().m_WaitSemaphores[i] == semaphore && Get().m_WaitDstStageMasks[i] == waitDstStageMask) {
+					if (Get().m_TimelineWaitValues[i] < value) {
+						Get().m_TimelineWaitValues[i] = value;
+						return;
+					}
+
+					return;
+				}
+			}
+
+			Get().m_WaitSemaphores.emplace_back(semaphore);
+			Get().m_TimelineWaitValues.emplace_back(value);
+			Get().m_WaitDstStageMasks.emplace_back(waitDstStageMask);
+
+			Get().m_TimelineSemaphoresPresent = true;
 		}
 
 		void VulkanEngine::CPUFrameStart() {
@@ -439,13 +349,12 @@ namespace Cori {
 
 
 				VulkanStreamingLine::ProcessUploads();
-				VulkanVirtualBufferAllocator::SubmitCopies(frameData.m_CommandBuffer);
 				VulkanDynamicContainerUploadManager::ProcessUpdates(frameData.m_CommandBuffer);
 			}
 		}
 
 
-		void VulkanEngine::GPUFrameEnd(const FrameLatencyStamps& latencyStamps) {
+		void VulkanEngine::GPUFrameEnd() {
 			CORI_PROFILE_FUNCTION();
 
 			FrameInfo& frameData = m_FrameData[m_CurrentFrameInFlight];
@@ -492,6 +401,7 @@ namespace Cori {
 					.pWaitSemaphoreValues = m_TimelineWaitValues.data()
 				};
 
+				//TODO: vk::SubmitInfo2 exists, halo?
 				vk::SubmitInfo submitInfo{
 					.waitSemaphoreCount = static_cast<uint32_t>(m_WaitSemaphores.size()),
 					.pWaitSemaphores = m_WaitSemaphores.data(),
@@ -513,7 +423,6 @@ namespace Cori {
 				CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Graphics queue submission failed. Error: {}", vk::to_string(result));
 
 				vk::PresentInfoKHR presentInfoKHR{
-					.pNext = VulkanPresentTiming::PreparePresent(latencyStamps),
 					.waitSemaphoreCount = 1,
 					.pWaitSemaphores = &m_RenderFinishedSemaphores[m_CurrentSwapChainImageIndex],
 					.swapchainCount = 1,
@@ -521,9 +430,11 @@ namespace Cori {
 					.pImageIndices = &m_CurrentSwapChainImageIndex
 				};
 
-				result = m_PresentQueue.presentKHR(presentInfoKHR);
+				{
+					CORI_PROFILE_SCOPE("Present (vkQueuePresentKHR)");
+					result = m_PresentQueue.presentKHR(presentInfoKHR);
+				}
 
-				VulkanPresentTiming::FinishPresent(result);
 				VulkanDeviceLossDebug::CheckResult(result, "vkQueuePresentKHR");
 
 				if (result == vk::Result::eErrorOutOfDateKHR) {
@@ -534,8 +445,6 @@ namespace Cori {
 					}
 				} else if (result != vk::Result::eSuccess) {
 					CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Presentation failed. Error: {}", vk::to_string(result));
-				} else {
-					VulkanPresentTiming::Poll();
 				}
 			}
 
@@ -544,6 +453,183 @@ namespace Cori {
 			m_TimelineWaitValues.clear();
 			m_TimelineSemaphoresPresent = false;
 			m_CurrentFrameInFlight = (m_CurrentFrameInFlight + 1) % FRAMES_IN_FLIGHT;
+		}
+
+		uint64_t VulkanEngine::GetFreeVramAmmount() const {
+			vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+			vk::PhysicalDeviceMemoryProperties2 props{ .pNext = &budget };
+			m_PhysicalDevice.getMemoryProperties2(&props);
+
+			return budget.heapBudget[m_VramHeap] - std::min(budget.heapUsage[m_VramHeap], budget.heapBudget[m_VramHeap]);
+		}
+
+		uint64_t VulkanEngine::GetFreeBarAmmount() const {
+			vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+			vk::PhysicalDeviceMemoryProperties2 props{ .pNext = &budget };
+			m_PhysicalDevice.getMemoryProperties2(&props);
+
+			return m_HasReBar ? budget.heapBudget[m_ReBarHeap] - std::min(budget.heapUsage[m_ReBarHeap], budget.heapBudget[m_ReBarHeap]) : 0;
+		}
+
+		bool VulkanEngine::HasReBar() {
+			return m_HasReBar;
+		}
+
+		bool VulkanEngine::HasHostImageCopy() const {
+			return m_HostImageCopyEnabled;
+		}
+
+		VulkanEngine::~VulkanEngine() {
+			MasterRenderer::Shutdown();
+
+			auto result = m_Device.waitIdle();
+			VulkanDeviceLossDebug::CheckResult(result, "vkDeviceWaitIdle during VulkanEngine teardown");
+			if (result != vk::Result::eSuccess) {
+				CORI_CORE_ERROR_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self }, "Calling wait idle on device has failed with error {}, anyway...", vk::to_string(result));
+			}
+
+			CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Calling wait idle on device has failed. Error: {}", vk::to_string(result));
+
+			VulkanDynamicContainerUploadManager::Shutdown();
+			VulkanVirtualBufferAllocator::Shutdown();
+			VulkanMaterialSystem::Shutdown();
+			VulkanShaderEffectManager::Shutdown();
+			VulkanTextureManager::Shutdown();
+			VulkanMeshManager::Shutdown();
+			VulkanStreamingLine::Shutdown();
+			VulkanStreamingLine2::Shutdown();
+			VulkanShaderManager::Shutdown();
+			VulkanGlobalLayoutManager::Shutdown();
+			ThumbnailAtlas::Shutdown();
+			DeletionQueue::Shutdown();
+			ImGuiRenderer::Shutdown();
+			VulkanImageViewManager::Shutdown();
+
+			VulkanContainerSync::Shutdown();
+
+			VulkanDeviceLossDebug::Shutdown();
+
+			Profiling::GPUSchedulerTrace::Shutdown();
+			Profiling::GPUMetricsSampler::Shutdown();
+			Profiling::PerfSampler::Shutdown();
+
+			if (m_TransferGPUProfilerContext != m_GraphicsGPUProfilerContext) {
+				CORI_PROFILE_GPU_CONTEXT_DESTROY(m_TransferGPUProfilerContext);
+			}
+			m_TransferGPUProfilerContext = nullptr;
+
+			CORI_PROFILE_GPU_CONTEXT_DESTROY(m_GraphicsGPUProfilerContext);
+
+			for (auto& semaphore : m_RenderFinishedSemaphores) {
+				m_Device.destroySemaphore(semaphore);
+			}
+
+			for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++ ) {
+				FrameInfo& frameData = m_FrameData[i];
+				m_Device.destroySemaphore(frameData.m_PresentCompleteSemaphore);
+				m_Device.destroyFence(frameData.m_DrawFence);
+				m_Device.freeCommandBuffers(m_GraphicsCommandPool, 1, &frameData.m_CommandBuffer);
+			}
+
+			m_Device.destroyCommandPool(m_GraphicsCommandPool);
+			m_Device.destroyCommandPool(m_TransferCommandPool);
+
+			for (auto& imageView : m_SwapChainImageViews) {
+				m_Device.destroyImageView(imageView);
+			}
+
+			m_Device.destroySwapchainKHR(m_SwapChain);
+			m_Instance.destroySurfaceKHR(m_Surface);
+
+			VmaLeakLog::DumpLiveAllocations("VulkanEngine teardown");
+			m_Allocator.destroy();
+			VmaLeakLog::LogCollectedLeaks("VulkanEngine teardown");
+
+			m_Device.destroy();
+			m_Instance.destroyDebugUtilsMessengerEXT(m_DebugMessenger);
+			m_Instance.destroy();
+			s_Instance = nullptr;
+		}
+
+		VulkanEngine::VulkanEngine(void* window, const vk::Extent2D swapChainExtent) {
+			s_Instance = this;
+			PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+			VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
+
+			m_WaitSemaphores.reserve(4);
+
+			m_Window = window;
+			m_ValidationLayers = false;
+				#if defined(DEBUG_BUILD) && !defined(CORI_ENABLE_PROFILING)
+			m_ValidationLayers = g_RendererConfig.ValidationLayers;
+				#endif
+			m_DeviceExtensions.push_back(vk::KHRSwapchainExtensionName);
+			m_DeviceExtensions.push_back(vk::EXTMemoryPriorityExtensionName);
+			m_DeviceExtensions.push_back(vk::EXTMemoryBudgetExtensionName);
+			m_DeviceExtensions.push_back(vk::EXTShaderObjectExtensionName);
+			m_DeviceExtensions.push_back(vk::KHRRobustness2ExtensionName);
+			//m_DeviceExtensions.push_back(vk::KHRPushDescriptorExtensionName);
+			//m_DeviceExtensions.push_back(vk::KHRUnifiedImageLayoutsExtensionName);
+			m_DeviceExtensions.push_back(vk::EXTExtendedDynamicState3ExtensionName);
+			m_DeviceExtensions.push_back(vk::EXTDescriptorBufferExtensionName);
+				#ifdef CORI_ENABLE_PROFILING
+			m_DeviceExtensions.push_back(vk::EXTCalibratedTimestampsExtensionName);
+				#endif
+
+			VulkanDeviceLossDebug::Init();
+
+			m_OptionalDeviceExtensions.push_back(vk::EXTDeviceFaultExtensionName);
+			m_OptionalDeviceExtensions.push_back(vk::EXTHostImageCopyExtensionName);
+			m_OptionalDeviceExtensions.push_back(vk::KHRInternallySynchronizedQueuesExtensionName);
+
+			if (s_EnableDeviceAddressBindingReport) {
+				m_OptionalDeviceExtensions.push_back(vk::EXTDeviceAddressBindingReportExtensionName);
+			}
+
+			#ifdef CORI_VK_DL_DEBUG_AMD
+			m_OptionalDeviceExtensions.push_back(vk::AMDBufferMarkerExtensionName);
+			#endif
+
+			m_InstanceExtensions.push_back(vk::EXTDebugUtilsExtensionName);
+
+			m_NewWindowSizeX.store(swapChainExtent.width, std::memory_order_relaxed);
+			m_NewWindowSizeY.store(swapChainExtent.height, std::memory_order_relaxed);
+
+			CreateInstance();
+			SetupDebugMessenger();
+			CreateSurface();
+			PickPhysicalDevice();
+			CreateDevice();
+			CreateGPUProfilerContexts();
+			InitializeVMA();
+			CreateSwapChain();
+			CreateCommandPools();
+			CreateCommandBuffer();
+			CreateSyncObjects();
+			CheckReBarSupport();
+
+			VulkanDeviceLossDebug::InitDeviceResources();
+
+			VulkanContainerSync::Init();
+
+			ImGuiRenderer::Init(m_Window);
+			VulkanImageViewManager::Init();
+			DeletionQueue::Init();
+			VulkanGlobalLayoutManager::Init();
+			VulkanShaderManager::Init();
+
+			//TODO: respect mesh mode when there is one
+			VulkanStreamingLine2::Init(g_GraphicsMemoryConfig.TextureStreamingMode == TextureStreamingType::eDecodeThenStaging);
+			VulkanStreamingLine::Init();
+			VulkanMeshManager::Init();
+			VulkanTextureManager::Init();
+			VulkanShaderEffectManager::Init();
+			VulkanMaterialSystem::Init();
+			VulkanVirtualBufferAllocator::Init();
+			VulkanDynamicContainerUploadManager::Init();
+			VulkanTextureManager::AllocateMemoryPool();
+			ThumbnailAtlas::Init();
+			MasterRenderer::Init();
 		}
 
 		void VulkanEngine::CreateInstance() {
@@ -562,8 +648,8 @@ namespace Cori {
 
 				for (const auto& extension :  m_InstanceExtensions) {
 					CORI_CORE_ASSERT(!std::ranges::none_of(extensionProperties, [extension](auto const& extensionProperty) {
-						return strcmp(extensionProperty.extensionName, extension) == 0;
-					}), "Required instance extension '{}' is not supported. Vulkan instance can't be created.", extension);
+						                 return strcmp(extensionProperty.extensionName, extension) == 0;
+					                 }), "Required instance extension '{}' is not supported. Vulkan instance can't be created.", extension);
 				}
 			}
 
@@ -577,16 +663,16 @@ namespace Cori {
 
 				for (const auto& layer :  requiredLayers) {
 					CORI_CORE_ASSERT(!std::ranges::none_of(layerProperties, [layer](auto const& layerProperty) {
-						return strcmp(layerProperty.layerName, layer) == 0;
-					}), "Required layer '{}' is not supported. Vulkan instance can't be created.", layer);
+						                 return strcmp(layerProperty.layerName, layer) == 0;
+					                 }), "Required layer '{}' is not supported. Vulkan instance can't be created.", layer);
 				}
 			}
 
 			constexpr vk::ApplicationInfo appInfo{
 				.pApplicationName   = "Cori Application",
-				.applicationVersion = VK_MAKE_VERSION( 1, 0, 0 ),
+				.applicationVersion = VK_MAKE_VERSION( 0, 6, 7 ),
 				.pEngineName        = "Cori Engine",
-				.engineVersion      = VK_MAKE_VERSION( 1, 0, 0 ),
+				.engineVersion      = VK_MAKE_VERSION( 0, 6, 7 ),
 				.apiVersion         = vk::ApiVersion13
 			};
 
@@ -650,9 +736,9 @@ namespace Cori {
 
 				auto queueFamilies = device.getQueueFamilyProperties();
 				bool supportsGraphics =
-				std::ranges::any_of(queueFamilies, [](auto const& qfp) {
-					return !!(qfp.queueFlags & vk::QueueFlagBits::eGraphics);
-				});
+					std::ranges::any_of(queueFamilies, [](auto const& qfp) {
+						return !!(qfp.queueFlags & vk::QueueFlagBits::eGraphics);
+					});
 
 				auto [result_, availableDeviceExtensions] = device.enumerateDeviceExtensionProperties();
 				CORI_CORE_ASSERT(result_ == vk::Result::eSuccess, "Failed to enumerate available physical device extensions. Error: {}", vk::to_string(result_));
@@ -731,6 +817,8 @@ namespace Cori {
 		}
 
 		void VulkanEngine::CreateDevice() {
+			//this is awful, i wanna puke looking at this
+			//TODO: untangle this fucking mess, jeezz what was I smoking when I wrote this. and add internal sync to transfer queue (or graphics queue if they are the same queue) when supported
 			std::vector<vk::QueueFamilyProperties> queueFamilyProperties = m_PhysicalDevice.getQueueFamilyProperties();
 
 			auto graphicsQueueFamilyProperty = std::ranges::find_if(queueFamilyProperties, [](auto const& qfp) {
@@ -738,18 +826,23 @@ namespace Cori {
 			});
 
 			auto transferQueueFamilyProperty = std::ranges::find_if(queueFamilyProperties, [](auto const& qfp) {
-				bool hasGraphics = (qfp.queueFlags & vk::QueueFlagBits::eGraphics) != static_cast<vk::QueueFlags>(0);
-				bool hasTransfer = (qfp.queueFlags & vk::QueueFlagBits::eTransfer) != static_cast<vk::QueueFlags>(0);
-				return !hasGraphics && hasTransfer;
+				constexpr auto other = vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute | vk::QueueFlagBits::eVideoDecodeKHR | vk::QueueFlagBits::eVideoEncodeKHR;
+				return (qfp.queueFlags & vk::QueueFlagBits::eTransfer) && !(qfp.queueFlags & other);
 			});
+
+			if (transferQueueFamilyProperty == queueFamilyProperties.end()) {
+				transferQueueFamilyProperty = std::ranges::find_if(queueFamilyProperties, [](auto const& qfp) {
+					return (qfp.queueFlags & vk::QueueFlagBits::eTransfer) && !(qfp.queueFlags & vk::QueueFlagBits::eGraphics);
+				});
+			}
+
+			m_GraphicsQueueFamilyIndex = static_cast<uint32_t>(std::distance(queueFamilyProperties.begin(), graphicsQueueFamilyProperty));
 
 			if (transferQueueFamilyProperty != queueFamilyProperties.end()) {
 				m_TransferQueueFamilyIndex = static_cast<uint32_t>(std::distance(queueFamilyProperties.begin(), transferQueueFamilyProperty));
 			} else {
 				m_TransferQueueFamilyIndex = m_GraphicsQueueFamilyIndex;
 			}
-
-			m_GraphicsQueueFamilyIndex = static_cast<uint32_t>(std::distance(queueFamilyProperties.begin(), graphicsQueueFamilyProperty));
 
 			auto [result, presentSupported] = m_PhysicalDevice.getSurfaceSupportKHR(m_GraphicsQueueFamilyIndex, &*m_Surface);
 			CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Query vkGetPhysicalDeviceSurfaceSupportKHR failed. Error: {}", vk::to_string(result));
@@ -817,8 +910,21 @@ namespace Cori {
 				addressBindingReportEnabled = addressBindingFeatures.get<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>().reportAddressBinding;
 			}
 
-			const bool presentTimingEnabled = VulkanPresentTiming::ResolveSupport(m_PhysicalDevice, m_Surface);
-			const bool presentWaitEnabled = VulkanPresentTiming::IsPresentQueueThrottleSupported();
+			bool hostImageCopyEnabled = IsDeviceExtensionEnabled(vk::EXTHostImageCopyExtensionName);
+
+			if (hostImageCopyEnabled) {
+				m_HostImageCopyEnabled = true;
+				auto hostImageCopyFeatures = m_PhysicalDevice.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceHostImageCopyFeaturesEXT>();
+				hostImageCopyEnabled = hostImageCopyFeatures.get<vk::PhysicalDeviceHostImageCopyFeaturesEXT>().hostImageCopy;
+			}
+
+			bool internallySyncedQueuesEnabled = IsDeviceExtensionEnabled(vk::KHRInternallySynchronizedQueuesExtensionName);
+
+			if (internallySyncedQueuesEnabled) {
+				m_InternallySyncedQueuesEnabled = true;
+				auto internallySyncedQueues = m_PhysicalDevice.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceInternallySynchronizedQueuesFeaturesKHR>();
+				internallySyncedQueuesEnabled = internallySyncedQueues.get<vk::PhysicalDeviceInternallySynchronizedQueuesFeaturesKHR>().internallySynchronizedQueues;
+			}
 
 			vk::StructureChain<vk::PhysicalDeviceFeatures2,
 			                   vk::PhysicalDeviceVulkan13Features,
@@ -830,61 +936,59 @@ namespace Cori {
 			                   vk::PhysicalDeviceDescriptorBufferFeaturesEXT,
 			                   vk::PhysicalDeviceFaultFeaturesEXT,
 			                   vk::PhysicalDeviceAddressBindingReportFeaturesEXT,
-			                   vk::PhysicalDevicePresentTimingFeaturesEXT,
-			                   vk::PhysicalDevicePresentId2FeaturesKHR,
-			                   vk::PhysicalDevicePresentWait2FeaturesKHR,
-								vk::PhysicalDeviceRobustness2FeaturesKHR> featureChain = {
-					{
-						.features = {
-							.robustBufferAccess = true,
-							.multiDrawIndirect = true,
-							.fillModeNonSolid = true,
-							.wideLines = true,
-							.samplerAnisotropy = true,
-							.fragmentStoresAndAtomics = true,
-							.shaderInt64 = true
-						}
-					},
-					{
-						.shaderDemoteToHelperInvocation = true,
-						.synchronization2 = true,
-						.dynamicRendering = true
-					},
-					{
-						.drawIndirectCount = true,
-						.shaderBufferInt64Atomics = true,
-						.descriptorIndexing = true,
-						.shaderSampledImageArrayNonUniformIndexing = true,
-						.shaderStorageBufferArrayNonUniformIndexing = true,
-						.shaderStorageImageArrayNonUniformIndexing = true,
-						.descriptorBindingSampledImageUpdateAfterBind = true,
-						.descriptorBindingStorageImageUpdateAfterBind = true,
-						.descriptorBindingStorageBufferUpdateAfterBind = true,
-						.descriptorBindingPartiallyBound = true,
-						.runtimeDescriptorArray = true,
-						.samplerFilterMinmax = true,
-						.scalarBlockLayout = true,
-
-						.hostQueryReset = true,
-						.timelineSemaphore = true,
-						.bufferDeviceAddress = true
-					},
-					{.shaderDrawParameters = true},
-					{.extendedDynamicState = true},
-					{.memoryPriority = true},
-					{.shaderObject = true},
-					{.descriptorBuffer = true},
-					{ .deviceFault = deviceFaultEnabled },
-					{ .reportAddressBinding = addressBindingReportEnabled },
-					{ .presentTiming = presentTimingEnabled },
-					{ .presentId2 = presentTimingEnabled },
-					{ .presentWait2 = presentWaitEnabled },
-					{
-						.robustBufferAccess2 = true,
-						.robustImageAccess2 = true,
-						.nullDescriptor = true
+			                   vk::PhysicalDeviceRobustness2FeaturesKHR,
+			                   vk::PhysicalDeviceHostImageCopyFeaturesEXT,
+								vk::PhysicalDeviceInternallySynchronizedQueuesFeaturesKHR> featureChain = {
+				{
+					.features = {
+						.robustBufferAccess = true,
+						.multiDrawIndirect = true,
+						.fillModeNonSolid = true,
+						.wideLines = true,
+						.samplerAnisotropy = true,
+						.fragmentStoresAndAtomics = true,
+						.shaderInt64 = true
 					}
-				};
+				},
+				{
+					.shaderDemoteToHelperInvocation = true,
+					.synchronization2 = true,
+					.dynamicRendering = true
+				},
+				{
+					.drawIndirectCount = true,
+					.shaderBufferInt64Atomics = true,
+					.descriptorIndexing = true,
+					.shaderSampledImageArrayNonUniformIndexing = true,
+					.shaderStorageBufferArrayNonUniformIndexing = true,
+					.shaderStorageImageArrayNonUniformIndexing = true,
+					.descriptorBindingSampledImageUpdateAfterBind = true,
+					.descriptorBindingStorageImageUpdateAfterBind = true,
+					.descriptorBindingStorageBufferUpdateAfterBind = true,
+					.descriptorBindingPartiallyBound = true,
+					.runtimeDescriptorArray = true,
+					.samplerFilterMinmax = true,
+					.scalarBlockLayout = true,
+
+					.hostQueryReset = true,
+					.timelineSemaphore = true,
+					.bufferDeviceAddress = true
+				},
+				{.shaderDrawParameters = true},
+				{.extendedDynamicState = true},
+				{.memoryPriority = true},
+				{.shaderObject = true},
+				{.descriptorBuffer = true},
+				{ .deviceFault = deviceFaultEnabled },
+				{ .reportAddressBinding = addressBindingReportEnabled },
+				{
+					.robustBufferAccess2 = true,
+					.robustImageAccess2 = true,
+					.nullDescriptor = true
+				},
+				{ .hostImageCopy = hostImageCopyEnabled },
+				{ .internallySynchronizedQueues = internallySyncedQueuesEnabled }
+			};
 
 			if (!deviceFaultEnabled) {
 				featureChain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
@@ -894,13 +998,14 @@ namespace Cori {
 				featureChain.unlink<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
 			}
 
-			if (!presentTimingEnabled) {
-				featureChain.unlink<vk::PhysicalDevicePresentTimingFeaturesEXT>();
-				featureChain.unlink<vk::PhysicalDevicePresentId2FeaturesKHR>();
+			if (!hostImageCopyEnabled) {
+				m_HostImageCopyEnabled = false;
+				featureChain.unlink<vk::PhysicalDeviceHostImageCopyFeaturesEXT>();
 			}
 
-			if (!presentWaitEnabled) {
-				featureChain.unlink<vk::PhysicalDevicePresentWait2FeaturesKHR>();
+			if (!internallySyncedQueuesEnabled) {
+				m_InternallySyncedQueuesEnabled = false;
+				featureChain.unlink<vk::PhysicalDeviceInternallySynchronizedQueuesFeaturesKHR>();
 			}
 
 			float graphicsAndPresentQueuePriority = 1.0f;
@@ -948,8 +1053,8 @@ namespace Cori {
 			}
 
 			m_NvidiaInstrumentation = m_NvidiaInstrumentation
-				&& IsDeviceExtensionEnabled(vk::NVDeviceDiagnosticCheckpointsExtensionName)
-				&& IsDeviceExtensionEnabled(vk::NVDeviceDiagnosticsConfigExtensionName);
+			                          && IsDeviceExtensionEnabled(vk::NVDeviceDiagnosticCheckpointsExtensionName)
+			                          && IsDeviceExtensionEnabled(vk::NVDeviceDiagnosticsConfigExtensionName);
 
 			vk::PhysicalDeviceDiagnosticsConfigFeaturesNV nvidiaDiagnosticsFeatures{
 				.pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
@@ -959,9 +1064,9 @@ namespace Cori {
 			vk::DeviceDiagnosticsConfigCreateInfoNV nvidiaDiagnosticsConfig{
 				.pNext = &nvidiaDiagnosticsFeatures,
 				.flags = vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableResourceTracking
-					| vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableAutomaticCheckpoints
-					| vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderDebugInfo
-					| vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderErrorReporting
+				         | vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableAutomaticCheckpoints
+				         | vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderDebugInfo
+				         | vk::DeviceDiagnosticsConfigFlagBitsNV::eEnableShaderErrorReporting
 			};
 
 			vk::DeviceCreateInfo deviceCreateInfo{
@@ -980,7 +1085,6 @@ namespace Cori {
 
 			VulkanDeviceLossDebug::SetAmdSupport(deviceFaultEnabled, addressBindingReportEnabled, IsDeviceExtensionEnabled(vk::AMDBufferMarkerExtensionName));
 			VulkanDeviceLossDebug::SetNvidiaInstrumented(m_NvidiaInstrumentation);
-			VulkanPresentTiming::OnDeviceCreated(m_Device);
 
 			m_Device.getQueue(m_GraphicsQueueFamilyIndex, 0, &m_GraphicsQueue);
 			SetDebugName(m_GraphicsQueue, "Graphics Queue");
@@ -1048,6 +1152,9 @@ namespace Cori {
 
 		void VulkanEngine::CreateGPUProfilerContexts() {
 			#ifdef CORI_ENABLE_PROFILING
+			Profiling::GPUSchedulerTrace::Init();
+			Profiling::GPUMetricsSampler::Init();
+
 			#if defined(_WIN32)
 			constexpr vk::TimeDomainEXT requiredTimeDomain = vk::TimeDomainEXT::eQueryPerformanceCounter;
 			#else
@@ -1078,9 +1185,9 @@ namespace Cori {
 
 			if (queueFamilySupportsTimestamps(m_GraphicsQueueFamilyIndex)) {
 				m_GraphicsGPUProfilerContext = CORI_PROFILE_GPU_CONTEXT(m_PhysicalDevice, m_Device,
-					VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool,
-					VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceCalibrateableTimeDomainsEXT,
-					VULKAN_HPP_DEFAULT_DISPATCHER.vkGetCalibratedTimestampsEXT);
+				                                                        VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool,
+				                                                        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceCalibrateableTimeDomainsEXT,
+				                                                        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetCalibratedTimestampsEXT);
 				CORI_PROFILE_GPU_CONTEXT_NAME(m_GraphicsGPUProfilerContext, "Graphics Queue");
 			} else {
 				CORI_CORE_WARN_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self }, "Graphics queue family {} reports 0 valid timestamp bits, its Tracy GPU context will be disabled.", m_GraphicsQueueFamilyIndex);
@@ -1089,9 +1196,9 @@ namespace Cori {
 			if (m_DedicatedTransferQueue) {
 				if (queueFamilySupportsTimestamps(m_TransferQueueFamilyIndex)) {
 					m_TransferGPUProfilerContext = CORI_PROFILE_GPU_CONTEXT(m_PhysicalDevice, m_Device,
-						VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool,
-						VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceCalibrateableTimeDomainsEXT,
-						VULKAN_HPP_DEFAULT_DISPATCHER.vkGetCalibratedTimestampsEXT);
+					                                                        VULKAN_HPP_DEFAULT_DISPATCHER.vkResetQueryPool,
+					                                                        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceCalibrateableTimeDomainsEXT,
+					                                                        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetCalibratedTimestampsEXT);
 					CORI_PROFILE_GPU_CONTEXT_NAME(m_TransferGPUProfilerContext, "Transfer Queue");
 				} else {
 					CORI_CORE_WARN_TAGGED({ Logger::Tags::Graphics::Self, Logger::Tags::Graphics::Vulkan::Self }, "Transfer queue family {} reports 0 valid timestamp bits, its Tracy GPU context will be disabled.", m_TransferQueueFamilyIndex);
@@ -1160,11 +1267,17 @@ namespace Cori {
 					}
 				}
 
+				for (const auto& availablePresentMode : availablePresentModes) {
+					if (availablePresentMode == vk::PresentModeKHR::eImmediate) {
+						return availablePresentMode;
+					}
+				}
+
 				return vk::PresentModeKHR::eFifo;
 			};
 
 			m_SwapChainImageFormat = ChooseFormat();
-			auto mode = ChooseMode();
+			auto mode = std::getenv("CORI_FIFO") ? vk::PresentModeKHR::eFifo : ChooseMode();
 			m_SwapChainExtent = GetTargetSwapChainExtent();
 			auto minImageCount = std::max( 3u, surfaceCapabilities.minImageCount );
 			if ((0 < surfaceCapabilities.maxImageCount) && (surfaceCapabilities.maxImageCount < minImageCount)) {
@@ -1172,7 +1285,6 @@ namespace Cori {
 			}
 
 			vk::SwapchainCreateInfoKHR swapChainCreateInfo{
-				.flags = VulkanPresentTiming::GetSwapChainCreateFlags(),
 				.surface = m_Surface,
 				.minImageCount = minImageCount,
 				.imageFormat = m_SwapChainImageFormat.format,
@@ -1205,8 +1317,6 @@ namespace Cori {
 
 			SetDebugName(m_SwapChain, "Main SwapChain");
 
-			VulkanPresentTiming::OnSwapChainCreated(m_SwapChain, static_cast<uint32_t>(m_SwapChainImages.size()));
-
 			vk::ImageViewCreateInfo imageViewCreateInfo{
 				.viewType = vk::ImageViewType::e2D,
 				.format = m_SwapChainImageFormat.format,
@@ -1237,8 +1347,6 @@ namespace Cori {
 		void VulkanEngine::ResizeSwapChain() {
 			auto result = m_Device.waitIdle();
 			CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Calling wait idle on device has failed. Error: {}", vk::to_string(result));
-
-			VulkanPresentTiming::OnSwapChainDestroyed();
 
 			for (auto& imageView : m_SwapChainImageViews) {
 				m_Device.destroyImageView(imageView);
@@ -1288,6 +1396,8 @@ namespace Cori {
 			}
 		}
 
+
+
 		void VulkanEngine::CreateSyncObjects() {
 			for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
 				auto [result, semaphore] = m_Device.createSemaphore(vk::SemaphoreCreateInfo());
@@ -1311,42 +1421,33 @@ namespace Cori {
 				SetDebugName(semaphore, name);
 			}
 		}
-		bool VulkanEngine::IsDeviceExtensionEnabled(const std::string_view extension) {
-			return std::ranges::any_of(m_EnabledDeviceExtensions, [extension](const char* enabled) {
-				return extension == enabled;
-			});
-		}
 
-		void VulkanEngine::AddWaitSemaphore(const vk::Semaphore semaphore, const vk::PipelineStageFlags waitDstStageMask) {
-			for (uint32_t i = 0; i < Get().m_WaitSemaphores.size(); i++) {
-				if (Get().m_WaitSemaphores[i] == semaphore && Get().m_WaitDstStageMasks[i] == waitDstStageMask) {
-					return;
+		void VulkanEngine::CheckReBarSupport() {
+			vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+			vk::PhysicalDeviceMemoryProperties2 props{ .pNext = &budget };
+			m_PhysicalDevice.getMemoryProperties2(&props);
+			vk::PhysicalDeviceMemoryProperties& mem = props.memoryProperties;
+
+			vk::DeviceSize vramSize = 0;
+			for (uint32_t h = 0; h < mem.memoryHeapCount; h++) {
+				if ((mem.memoryHeaps[h].flags & vk::MemoryHeapFlagBits::eDeviceLocal) && mem.memoryHeaps[h].size > vramSize) {
+					vramSize = mem.memoryHeaps[h].size;
+					m_VramHeap = h;
 				}
 			}
 
-			Get().m_WaitSemaphores.emplace_back(semaphore);
-			Get().m_TimelineWaitValues.emplace_back(0);
-			Get().m_WaitDstStageMasks.emplace_back(waitDstStageMask);
-		}
-
-		void VulkanEngine::AddWaitTimelineSemaphore(const vk::Semaphore semaphore, const uint64_t value, const vk::PipelineStageFlags waitDstStageMask) {
-			for (uint32_t i = 0; i < Get().m_WaitSemaphores.size(); i++) {
-				if (Get().m_WaitSemaphores[i] == semaphore && Get().m_WaitDstStageMasks[i] == waitDstStageMask) {
-					if (Get().m_TimelineWaitValues[i] < value) {
-						Get().m_TimelineWaitValues[i] = value;
-						return;
-					}
-					
-					return;
+			constexpr auto barFlags = vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible;
+			for (uint32_t t = 0; t < mem.memoryTypeCount; t++) {
+				uint32_t heap = mem.memoryTypes[t].heapIndex;
+				if ((mem.memoryTypes[t].propertyFlags & barFlags) == barFlags && heap == m_VramHeap) {
+					m_ReBarHeap = heap;
+					m_HasReBar = true;
+					break;
 				}
 			}
-
-			Get().m_WaitSemaphores.emplace_back(semaphore);
-			Get().m_TimelineWaitValues.emplace_back(value);
-			Get().m_WaitDstStageMasks.emplace_back(waitDstStageMask);
-
-			Get().m_TimelineSemaphoresPresent = true;
 		}
+
+		VulkanEngine* VulkanEngine::s_Instance{ nullptr };
 
 	}
 }

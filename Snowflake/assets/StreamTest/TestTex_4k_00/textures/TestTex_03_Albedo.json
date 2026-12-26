@@ -1,0 +1,10 @@
+{
+    "Metadata": {
+        "assetTypename": "Texture2",
+        "assetType": "eSecondary",
+        "assetDeletionPolicy": "eRefCounted"
+    },
+    "AssetData": {
+        "image": "../../set/TestTex_4k_00/textures/TestTex_03_Albedo.bc3.lz4.ctex"
+    }
+}

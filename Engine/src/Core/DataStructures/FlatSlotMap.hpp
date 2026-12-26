@@ -192,7 +192,7 @@ namespace Cori {
 
 				if (thresholdMet || clearInProgress) {
 					if (thresholdMet && !clearInProgress) {
-						m_ReusedIndexCounter = m_Holes.size();
+						m_ReusedIndexCounter = m_Holes.size() - 1;
 					}
 					else {
 						m_ReusedIndexCounter--;

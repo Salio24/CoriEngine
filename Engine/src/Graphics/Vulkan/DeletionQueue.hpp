@@ -11,6 +11,11 @@ namespace Cori {
 				std::optional<std::weak_ptr<std::mutex>> mutex;
 			};
 
+			struct QueuedVirtualBlock {
+				vma::VirtualBlock block;
+				std::optional<std::weak_ptr<std::mutex>> mutex;
+			};
+
 		public:
 			~DeletionQueue() {
 				FlushAll();
@@ -36,6 +41,12 @@ namespace Cori {
 				PushImage(image, s_DefaultDelay);
 			}
 
+			static void PushPool(vma::Pool pool, uint32_t delay);
+
+			static void PushPool(vma::Pool pool) {
+				PushPool(pool, s_DefaultDelay);
+			}
+
 			static void PushImage(VulkanImage& image, uint32_t delay);
 
 			static void PushShaderObject(vk::ShaderEXT object) {
@@ -54,7 +65,7 @@ namespace Cori {
 				PushVirtualBlock(block, s_DefaultDelay);
 			}
 
-			static void PushVirtualBlock(vma::VirtualBlock block, uint32_t delay);
+			static void PushVirtualBlock(vma::VirtualBlock block, uint32_t delay, const std::optional<std::weak_ptr<std::mutex>>& mutex = std::nullopt);
 
 			static void PushImGuiTexture(const ImTextureID id) {
 				PushImGuiTexture(id, s_DefaultDelay);
@@ -83,9 +94,10 @@ namespace Cori {
 			std::array<std::vector<std::function<void()>>, s_BucketCount> m_Deleters;
 			std::array<std::vector<VulkanBuffer>, s_BucketCount> m_BufferQueue;
 			std::array<std::vector<VulkanImage>, s_BucketCount> m_ImageQueue;
+			std::array<std::vector<vma::Pool>, s_BucketCount> m_PoolQueue;
 			std::array<std::vector<vk::ShaderEXT>, s_BucketCount> m_ShaderObjectQueue;
 			std::array<std::vector<QueuedVirtualAlloc>, s_BucketCount> m_VirtAllocQueue;
-			std::array<std::vector<vma::VirtualBlock>, s_BucketCount> m_VirtBlockQueue;
+			std::array<std::vector<QueuedVirtualBlock>, s_BucketCount> m_VirtBlockQueue;
 			std::array<std::vector<ImTextureID>, s_BucketCount> m_ImGuiTextureQueue;
 
 			static std::unique_ptr<DeletionQueue> s_Instance;

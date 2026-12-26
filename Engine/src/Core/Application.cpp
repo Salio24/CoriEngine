@@ -18,7 +18,7 @@ namespace Cori {
 	namespace Core {
 		Application* Application::s_Instance{ nullptr };
 
-		Application::Application(const char* windowName) : m_WorkerPool(std::thread::hardware_concurrency() == 1 ? 1 : std::max(1u, std::thread::hardware_concurrency() - 4)) {
+		Application::Application(const char* windowName) : m_WorkerPool(std::jthread::hardware_concurrency() == 1 ? 1 : std::max(1u, std::jthread::hardware_concurrency() - 4)) {
 			CORI_CORE_ASSERT(!s_Instance, "Trying to construct application for the second time. Application already exists!");
 			s_Instance = this;
 
@@ -29,7 +29,9 @@ namespace Cori {
 			m_Window = Window::Create(windowName, false);
 			Graphics::RenderThreadCommandQueue::SetExecuterThreadId(std::this_thread::get_id());
 
-			if (Threading::CpuTopology::ShouldBind()) {
+			if (const char* cpus = std::getenv("CORI_RT_CPUS")) {
+				Threading::CpuTopology::BindCurrentThreadToCpuList(cpus);
+			} else if (Threading::CpuTopology::ShouldBind()) {
 				Threading::CpuTopology::BindCurrentThreadToDomain(Threading::CpuTopology::PreferredDomain());
 			}
 
@@ -46,7 +48,7 @@ namespace Cori {
 			World::SceneManager::Init();
 			Audio::Mixer::Init();
 
-			m_GameTimer.SetTickrate(120);
+			m_GameTimer.SetTickrate(60);
 			m_GameTimer.SetTickrateUpdateFunc(std::bind(&Application::TickrateUpdate, this , std::placeholders::_1));
 
 			Graphics::VulkanEngine::EnterThreadedMode();
@@ -114,21 +116,18 @@ namespace Cori {
 
 		void Application::Run() {
 			while(m_Running) {
-				CORI_PROFILER_FRAME_START();
 				{
-					CORI_PROFILE_SCOPE("Cori Engine Global Update");
 					m_CommandQueue.Execute();
 
 					CORI_PROFILER_PLOT("Main thread CPU", Threading::CpuTopology::CurrentCpu());
-
-					m_FramePacer.WaitForFrameStart();
 
 					{
 						CORI_PROFILE_SCOPE("MasterFrameData wait");
 						Graphics::MasterRenderer::Get().BeginFrame();
 					}
-
-					m_FrameStartHostTime = Graphics::VulkanPresentTiming::HostNow();
+				}
+				CORI_PROFILER_FRAME_START();
+				{
 
 					m_Window->OnUpdate();
 					m_GameTimer.Update();
@@ -170,12 +169,7 @@ namespace Cori {
 						}
 					}
 
-					Graphics::MasterRenderer::Get().EndFrame(
-						Graphics::FrameLatencyStamps{
-							.inputTimestampSdl = m_Window->GetOldestInputTimestamp(),
-							.frameStartHost = GetFrameStartHostTime()
-						},
-						Graphics::g_RendererSettings);
+					Graphics::MasterRenderer::Get().EndFrame(Graphics::FrameSettings{ .r = Graphics::g_RendererSettings, .gms = Graphics::g_GraphicsMemorySettings, .burn = Graphics::g_GPUBurnSettings, .load = Graphics::g_ContainerLoadSettings });
 
 					m_LayerStack.ProcessQueue();
 				}

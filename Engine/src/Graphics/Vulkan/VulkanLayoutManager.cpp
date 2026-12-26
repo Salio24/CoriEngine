@@ -1,21 +1,35 @@
 #include "VulkanLayoutManager.hpp"
+#include "VulkanUploadSubsystem.hpp"
+
 namespace Cori {
 	namespace Graphics {
 		std::unique_ptr<VulkanGlobalLayoutManager> VulkanGlobalLayoutManager::s_Instance{ nullptr };
 
+		//avoiding circular dependency
+		namespace {
+			std::unique_ptr<VulkanDynamicVector<Byte>> s_DescriptorBuffer;
+		}
+
 		void VulkanGlobalLayoutManager::Init() {
 			CORI_CORE_ASSERT(!s_Instance, "VulkanGlobalLayoutManager is already initialized.");
+			s_DescriptorBuffer = std::make_unique<VulkanDynamicVector<Byte>>(QueueUsageFlagBits::eGraphics, vk::BufferUsageFlagBits::eSamplerDescriptorBufferEXT | vk::BufferUsageFlagBits::eResourceDescriptorBufferEXT | vk::BufferUsageFlagBits::eShaderDeviceAddress, "Global Descriptor Buffer");
 			s_Instance = std::unique_ptr<VulkanGlobalLayoutManager>(new VulkanGlobalLayoutManager());
 		}
 
 		void VulkanGlobalLayoutManager::Shutdown() {
 			s_Instance.reset();
+			s_DescriptorBuffer.reset();
 		}
 
 		VulkanGlobalLayoutManager& VulkanGlobalLayoutManager::Get() {
 			CORI_CORE_ASSERT(s_Instance, "Calling VulkanGlobalLayoutManager::Get but it was already destroyed or not yet created.");
 			return *s_Instance;
 		}
+
+		void VulkanGlobalLayoutManager::Sync() {
+			s_DescriptorBuffer->Sync();
+		}
+
 		void VulkanGlobalLayoutManager::UpdateSamplerDescriptor(const uint32_t slot, const vk::Sampler sampler) {
 			vk::DescriptorGetInfoEXT getInfo {
 				.type = vk::DescriptorType::eSampler,
@@ -27,7 +41,7 @@ namespace Cori {
 			std::vector<Byte> payload(descriptorSize);
 
 			VulkanEngine::GetLogicalDevice().getDescriptorEXT(&getInfo, descriptorSize, payload.data());
-			Get().m_DescriptorBuffer.InsertRange(payload, Get().m_SamplerBindingMemOffset + slot * descriptorSize);
+			s_DescriptorBuffer->InsertRange(payload, Get().m_SamplerBindingMemOffset + slot * descriptorSize);
 		}
 
 		void VulkanGlobalLayoutManager::UpdateSampledTextureDescriptor(const uint32_t slot, const vk::ImageView view) {
@@ -47,12 +61,12 @@ namespace Cori {
 
 			VulkanEngine::GetLogicalDevice().getDescriptorEXT(&getInfo, descriptorSize, payload.data());
 
-			Get().m_DescriptorBuffer.InsertRange(payload, Get().m_SampledImageBindingMemOffset + slot * descriptorSize);
+			s_DescriptorBuffer->InsertRange(payload, Get().m_SampledImageBindingMemOffset + slot * descriptorSize);
 		}
 
 		void VulkanGlobalLayoutManager::BindDescriptorBuffer(vk::CommandBuffer& cmb) {
 			vk::DescriptorBufferBindingInfoEXT bindInfo {
-				.address = Get().m_DescriptorBuffer.GetVulkanBuffer().GetBDA(),
+				.address = s_DescriptorBuffer->GetVulkanBuffer().GetBDA(),
 				.usage = vk::BufferUsageFlagBits::eSamplerDescriptorBufferEXT | vk::BufferUsageFlagBits::eResourceDescriptorBufferEXT
 			};
 
@@ -125,7 +139,7 @@ namespace Cori {
 			m_SamplerBindingMemOffset = VulkanEngine::GetLogicalDevice().getDescriptorSetLayoutBindingOffsetEXT(m_DescriptorSetLayout, 0);
 			m_SampledImageBindingMemOffset = VulkanEngine::GetLogicalDevice().getDescriptorSetLayoutBindingOffsetEXT(m_DescriptorSetLayout, 1);
 
-			m_DescriptorBuffer.Resize(alignedSize);
+			s_DescriptorBuffer->Resize(alignedSize);
 		}
 
 	}

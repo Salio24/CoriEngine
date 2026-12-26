@@ -155,6 +155,8 @@ project(CoriEngine)
             set(TRACY_DEBUGINFOD ON CACHE BOOL "")
         endif ()
         add_subdirectory(${CORI_ENGINE_SOURCE_DIR}/thirdparty/tracy EXCLUDE_FROM_ALL)
+        target_compile_definitions(TracyClient PRIVATE TRACY_NO_SAMPLE_RETIREMENT)
+        target_compile_definitions(TracyClient PRIVATE TRACY_NO_SAMPLE_BRANCH)
     endif ()
 
     #nsight aftermath
@@ -315,6 +317,17 @@ project(CoriEngine)
     #efsw
     add_subdirectory(${CORI_ENGINE_SOURCE_DIR}/thirdparty/efsw EXCLUDE_FROM_ALL)
 
+    #lz4
+    add_subdirectory(${CORI_ENGINE_SOURCE_DIR}/thirdparty/lz4/build/cmake EXCLUDE_FROM_ALL)
+
+    #zstd
+    set(ZSTD_BUILD_STATIC ON)
+    set(ZSTD_BUILD_SHARED OFF)
+    set(ZSTD_BUILD_PROGRAMS OFF)
+    set(ZSTD_BUILD_DICTBUILDER OFF)
+    set(ZSTD_MULTITHREAD_SUPPORT OFF)
+    add_subdirectory(${CORI_ENGINE_SOURCE_DIR}/thirdparty/zstd/build/cmake EXCLUDE_FROM_ALL)
+
 
 #find_package (Vulkan REQUIRED)
 
@@ -335,8 +348,7 @@ project(CoriEngine)
     )
 
     # my shared lib
-    add_library(${ENGINE_LIBRARY_NAME} STATIC ${MY_SOURCES}
-            src/Utility/ImGuiScale.hpp)
+    add_library(${ENGINE_LIBRARY_NAME} STATIC ${MY_SOURCES})
 
     if (CORI_MY_CONFIG)
         target_compile_definitions(${ENGINE_LIBRARY_NAME} PRIVATE
@@ -452,7 +464,7 @@ project(CoriEngine)
     target_compile_options(${ENGINE_LIBRARY_NAME} PUBLIC -freflection)
 
     # should be public
-    target_link_libraries(${ENGINE_LIBRARY_NAME} PUBLIC EnTT::EnTT spdlog::spdlog magic_enum::magic_enum imgui glm::glm nlohmann_json::nlohmann_json box2d::box2d stduuid utf8cpp tmxlite exprtk boost_pfr Vulkan::Headers GPUOpen::VulkanMemoryAllocator VulkanMemoryAllocator-Hpp::VulkanMemoryAllocator-Hpp Vulkan::Loader gch::small_vector sul::dynamic_bitset fast_obj_lib glaze_glaze tbb SDL3::SDL3-static stdc++exp efsw-static imguizmo)
+    target_link_libraries(${ENGINE_LIBRARY_NAME} PUBLIC EnTT::EnTT spdlog::spdlog magic_enum::magic_enum imgui glm::glm nlohmann_json::nlohmann_json box2d::box2d stduuid utf8cpp tmxlite exprtk boost_pfr Vulkan::Headers GPUOpen::VulkanMemoryAllocator VulkanMemoryAllocator-Hpp::VulkanMemoryAllocator-Hpp Vulkan::Loader gch::small_vector sul::dynamic_bitset fast_obj_lib glaze_glaze tbb SDL3::SDL3-static stdc++exp efsw-static imguizmo lz4_static libzstd_static)
 
     if (CORI_ENABLE_TRACY_PROFILER)
         target_link_libraries(${ENGINE_LIBRARY_NAME} PUBLIC Tracy::TracyClient)

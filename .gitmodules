@@ -94,3 +94,9 @@
 [submodule "Engine/thirdparty/ImGuizmo"]
 	path = Engine/thirdparty/ImGuizmo
 	url = https://github.com/CedricGuillemet/ImGuizmo.git
+[submodule "Engine/thirdparty/lz4"]
+	path = Engine/thirdparty/lz4
+	url = https://github.com/lz4/lz4
+[submodule "Engine/thirdparty/zstd"]
+	path = Engine/thirdparty/zstd
+	url = https://github.com/meta/zstd

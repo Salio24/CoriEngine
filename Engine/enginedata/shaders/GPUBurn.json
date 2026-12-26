@@ -1,0 +1,12 @@
+{
+  "Metadata": {
+    "assetTypename": "ComputeShader",
+    "assetType": "eSecondary",
+    "assetDeletionPolicy": "eRefCounted",
+    "assetFiles": [ "GPUBurn.spv" ]
+  },
+  "AssetData": {
+    "spv": "GPUBurn.spv",
+    "computeEntry": "burn"
+  }
+}

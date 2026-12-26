@@ -14,7 +14,7 @@
 #include "vk_mem_alloc.hpp"
 #include "VulkanDebugLabels.hpp"
 #include "DeviceLossDebug/VulkanDeviceLossDebug.hpp"
-#include "VulkanPresentTiming.hpp"
+#include "Graphics/RendererSettings.hpp"
 
 #define CORI_CHECK_VK_RESULT(result) (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)
 
@@ -164,6 +164,8 @@ namespace Cori {
 				return Get().m_TransferQueue;
 			}
 
+			static vk::Result SubmitToTransferQueue(vk::ArrayProxy<vk::SubmitInfo2 const> const& infos, vk::Fence fence = {});
+
 			static uint32_t GetTransferQueueFamilyIndex() {
 				return Get().m_TransferQueueFamilyIndex;
 			}
@@ -223,7 +225,23 @@ namespace Cori {
 
 			void GPUFrameMiddlePointSync();
 
-			void GPUFrameEnd(const FrameLatencyStamps& latencyStamps);
+			void GPUFrameEnd();
+
+			static void SetFrameSettings(const FrameSettings& settings) {
+				Get().m_FrameSettings = settings;
+			}
+
+			static FrameSettings GetFrameSettings() {
+				return Get().m_FrameSettings;
+			}
+
+			[[nodiscard]] uint64_t GetFreeVramAmmount() const;
+
+			[[nodiscard]] uint64_t GetFreeBarAmmount() const;
+
+			[[nodiscard]] bool HasReBar();
+
+			[[nodiscard]] bool HasHostImageCopy() const;
 
 			~VulkanEngine();
 
@@ -258,6 +276,8 @@ namespace Cori {
 
 			void CreateSyncObjects();
 
+			void CheckReBarSupport();
+
 			friend SceneRenderer;
 
 			vk::raii::Context m_Context;
@@ -271,6 +291,12 @@ namespace Cori {
 			bool m_DedicatedTransferQueue = false;
 			bool m_DedicatedPresentQueue = false;
 			bool m_DedicatedComputeQueue = false;
+
+			CORI_PROFILE_LOCKABLE_N(std::mutex, m_TransferQueueLock, "Transfer queue lock");
+
+			bool m_HasReBar{ false };
+			uint32_t m_ReBarHeap{ UINT32_MAX };
+			uint32_t m_VramHeap{};
 
 			vk::Queue m_TransferQueue = nullptr;
 			vk::Queue m_GraphicsQueue = nullptr;
@@ -318,12 +344,17 @@ namespace Cori {
 			static std::vector<const char*> m_EnabledDeviceExtensions;
 			static std::vector<const char*> m_InstanceExtensions;
 
+			bool m_HostImageCopyEnabled{ false };
+			bool m_InternallySyncedQueuesEnabled{ false };
+
 			bool m_NvidiaInstrumentation{ false };
 
 			bool m_ValidationLayers;
 
 			std::atomic<uint32_t> m_NewWindowSizeX{};
 			std::atomic<uint32_t> m_NewWindowSizeY{};
+
+			FrameSettings m_FrameSettings;
 
 			void* m_Window; // sdl window
 

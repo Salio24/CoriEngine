@@ -442,9 +442,10 @@ namespace Snowflake {
 
 		Cori::Core::Window& window = Cori::Core::Application::GetWindow();
 
-		if (window.GetWindowMode() != Cori::Core::WindowMode::RESIZABLE) {
-			if (const auto result = window.SetWindowMode(Cori::Core::WindowMode::RESIZABLE); !result) {
-				CORI_ERROR("Failed to put the editor window into resizable mode. Error: {}", result.error().what());
+		Cori::Core::WindowMode startMode = Cori::Graphics::g_RendererConfig.StartBorderless ? Cori::Core::WindowMode::BORDERLESS_WINDOWED : Cori::Core::WindowMode::RESIZABLE;
+		if (window.GetWindowMode() != startMode) {
+			if (const auto result = window.SetWindowMode(startMode); !result) {
+				CORI_ERROR("Failed to put the editor window into its start mode. Error: {}", result.error().what());
 			}
 		}
 

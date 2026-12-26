@@ -5,6 +5,9 @@
 #include "VulkanBuffer.hpp"
 #include "DeletionQueue.hpp"
 #include "VmaLeakLog.hpp"
+#include "VulkanContainerSync.hpp"
+#include "VulkanLayoutManager.hpp"
+#include "VulkanShaderManager.hpp"
 #include "Core/DataStructures/FlatSlotMap.hpp"
 #include "Utility/TemplateUtils.hpp"
 #include "Utility/BitHelpers.hpp"
@@ -22,7 +25,7 @@ namespace Cori {
 			bool UploadToAllocation(const std::span<T> data, uint64_t offset) {
 				CORI_PROFILE_FUNCTION();
 
-				CORI_CORE_ASSERT(m_Type == Type::CPUUpload, "Calling UploadToAllocation on VulkanVirtualBuffer that was created as a GPU scratch, this type of virtual buffer can not be uploaded from CPU.")
+				CORI_CORE_ASSERT(m_Type != Type::GPUScratch, "Calling UploadToAllocation on VulkanVirtualBuffer that was created as a GPU scratch, this type of virtual buffer can not be uploaded from CPU.")
 
 				#ifdef DEBUG_BUILD
 				if (alignof(T) > m_Alignment || m_Alignment % alignof(T) != 0) {
@@ -58,6 +61,20 @@ namespace Cori {
 				}
 
 				return true;
+			}
+
+			[[nodiscard]] Byte* GetMappedData() const {
+				CORI_CORE_ASSERT(m_Type == Type::CPUUpload, "Calling GetMappedData on VulkanVirtualBuffer that was created as a GPU scratch, this type of virtual buffer can not be written from CPU.")
+				return static_cast<Byte*>(VulkanEngine::GetAllocator().getAllocationInfo(m_Alloc).pMappedData) + m_StartOffset;
+			}
+
+			void FlushWrites() {
+				auto result = VulkanEngine::GetAllocator().flushAllocation(m_Alloc, m_StartOffset, m_Size);
+				CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Failed to flush the in place writes of VulkanVirtualBuffer. Error: {}", vk::to_string(result));
+
+				if (s_UploadListener) {
+					s_UploadListener(*this);
+				}
 			}
 
 			[[nodiscard]] vk::Buffer GetHeapHandle() {
@@ -100,6 +117,7 @@ namespace Cori {
 			std::string m_Name{ "Unnamed VulkanVirtualBuffer" };
 			#endif
 			static inline std::function<void(const VulkanVirtualBuffer&)> s_UploadListener;
+			static inline bool s_IsHybrid{ false };
 		};
 
 		//TODO: inject poison value to uninitialized memory in debug build in heaps
@@ -110,7 +128,7 @@ namespace Cori {
 
 			static VulkanVirtualBuffer CreateVirtualUploadBuffer(uint64_t size, uint64_t alignment, uint32_t dstFrameInFlight, const char* name = "");
 
-			static VulkanVirtualBuffer CreateVirtualScratchBuffer(uint64_t size, uint64_t alignment, uint32_t dstFrameInFlight, const char* name = "");
+			static VulkanVirtualBuffer CreateVirtualScratchBuffer(uint64_t size, uint64_t alignment, const char* name = "");
 
 			static void ClearGPUScratchBlock(uint32_t frameInFlight);
 
@@ -131,8 +149,8 @@ namespace Cori {
 			VulkanVirtualBufferAllocator();
 
 			enum class UploadArenaType {
-				BAR,
-				STAGING
+				eBAR,
+				eStaging
 			};
 
 			struct BufferCopyRegion {
@@ -141,7 +159,7 @@ namespace Cori {
 			};
 
 			std::variant<VulkanBuffer, std::pair<VulkanBuffer, VulkanBuffer>> m_UploadArenaHeap; // CPU visible heap
-			std::vector<vk::BufferCopy2> m_CopyRegions; // Used only in case of STAGING mode fallback.
+			std::vector<vk::BufferCopy2> m_CopyRegions; // Used only in case of eStaging mode fallback.
 			UploadArenaType m_UploadArenaType;
 			vma::VirtualBlock m_UploadArenaBlock;
 			uint64_t m_UploadArenaBDA;
@@ -149,18 +167,19 @@ namespace Cori {
 			VulkanBuffer m_GPUScratchHeap; // GPU only heap
 			vma::VirtualBlock m_GPUScratchBlock;
 			uint64_t m_GPUScratchBDA;
-			std::array<std::vector<vma::VirtualAllocation>, FRAMES_IN_FLIGHT> m_GPUScratchVirtualAllocations;
+			std::vector<vma::VirtualAllocation> m_GPUScratchVirtualAllocations;
 			std::array<std::vector<vma::VirtualAllocation>, FRAMES_IN_FLIGHT> m_UploadVirtualAllocations;
+			std::array<std::vector<vma::VirtualAllocation>, FRAMES_IN_FLIGHT> m_ScatterVirtualAllocations;
 
-
-			static constexpr uint64_t UPLOAD_ARENA_SIZE{ 16 * 1024 * 1024 }; // 16mb
-			static constexpr uint64_t GPU_SCRATCH_SIZE{ 128 * 1024 * 1024 }; // 128mb
+			static constexpr uint64_t UPLOAD_ARENA_SIZE{ 64 * 1024 * 1024 }; // 64mb
+			static constexpr uint64_t GPU_SCRATCH_SIZE{ 64 * 1024 * 1024 }; // 64mb
 
 			static constexpr vk::BufferUsageFlags HEAP_USAGE_FLAGS = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eIndirectBuffer;
 
 			static std::unique_ptr<VulkanVirtualBufferAllocator> s_Instance;
 		};
 
+		//legacy, so old dynnamic vector works
 		class VulkanDynamicContainerUploadManager {
 			struct PendingCopy {
 				vk::Buffer srcBuffer;
@@ -180,7 +199,6 @@ namespace Cori {
 
 		protected:
 			template <Utility::NotBool T> friend class VulkanDynamicVector;
-			template <typename T, QueueUsageFlags QUEUE_USAGE, vk::BufferUsageFlags BUFFER_USAGE, glz::string_literal NAME, typename Allocator> friend class VulkanGPUSyncedSequentialStorage;
 
 			static void BeginUpdate(vk::Buffer dstBuffer);
 
@@ -218,6 +236,7 @@ namespace Cori {
 			std::vector<vk::BufferMemoryBarrier2> m_BufferMemoryBarrierCache;
 
 			static constexpr vk::PipelineStageFlags2 s_GenericReadStages =
+				vk::PipelineStageFlagBits2::eDrawIndirect |
 				vk::PipelineStageFlagBits2::eVertexShader |
 				vk::PipelineStageFlagBits2::eFragmentShader |
 				vk::PipelineStageFlagBits2::eComputeShader;
@@ -864,420 +883,9 @@ namespace Cori {
 
 		};
 
-		template<typename T, uint16_t REUSE_THRESHOLD = 64, bool ENABLE_VERSIONING = true, Core::IsVersionedHandle HandleT = Core::Handle<T>, typename ConstHandleT = Core::ConstHandle<T>> requires std::derived_from<HandleT, ConstHandleT>
-		class VulkanFlatSlotMap {
-		public:
-			using Handle = HandleT;
-			using ConstHandle = ConstHandleT;
-
-			using SizeT = uint32_t;
-
-			template<bool IsConst>
-			struct IteratorImpl {
-				using iterator_category = std::bidirectional_iterator_tag;
-				using difference_type = std::ptrdiff_t;
-				using ValueType = T;
-				using pointer = typename std::conditional<IsConst, const T*, T*>::type;
-				using reference = typename std::conditional<IsConst, typename VulkanDynamicVector<T>::ConstReference, typename VulkanDynamicVector<T>::Reference>::type;
-				using MapType = typename std::conditional<IsConst, const VulkanFlatSlotMap, VulkanFlatSlotMap>::type;
-
-				IteratorImpl& operator++() {
-					SkipForward();
-					return *this;
-				}
-
-				IteratorImpl operator++(int32_t) {
-					IteratorImpl tmp = *this;
-					++(*this);
-					return tmp;
-				}
-
-				IteratorImpl& operator--() {
-					SkipBackwards();
-					return *this;
-				}
-
-				IteratorImpl operator--(int32_t) {
-					IteratorImpl tmp = *this;
-					--(*this);
-					return tmp;
-				}
-
-				template<bool OtherIsConst>
-				[[nodiscard]] bool operator==(const IteratorImpl<OtherIsConst>& other) const {
-					return m_Index == other.m_Index && m_Map == other.m_Map;
-				}
-				template<bool OtherIsConst>
-				[[nodiscard]] bool operator!=(const IteratorImpl<OtherIsConst>& other) const {
-					return !(*this == other);
-				}
-
-				[[nodiscard]] reference operator*() const {
-					return (*m_Map)[m_Index];
-				}
-
-				[[nodiscard]] pointer operator->() const {
-					return &(*m_Map)[m_Index];
-				}
-
-				[[nodiscard]] Handle GetHandle() const {
-					return m_Map->GetIndexHandle(m_Index);
-				}
-
-				[[nodiscard]] SizeT GetIndex() const {
-					return m_Index;
-				}
-
-				MapType* m_Map;
-
-			protected:
-				friend VulkanFlatSlotMap;
-				SizeT m_Index;
-				IteratorImpl(MapType* m, const SizeT index) : m_Map(m), m_Index(index) {}
-
-			private:
-				void SkipForward() {
-					sul::dynamic_bitset<>::size_type nextIndex = m_Map->m_SlotStates.find_next(m_Index);
-
-					if (nextIndex == sul::dynamic_bitset<>::npos) {
-						m_Index = static_cast<uint32_t>(m_Map->m_Data.Capacity());
-						return;
-					}
-
-					m_Index = nextIndex;
-				}
-
-				void SkipBackwards() {
-					sul::dynamic_bitset<>::size_type prevIndex = m_Map->m_SlotStates.find_prev(m_Index);
-
-					if (prevIndex != sul::dynamic_bitset<>::npos) {
-						m_Index = prevIndex;
-					}
-				}
-			};
-
-			using Iterator = IteratorImpl<false>;
-			using ConstIterator = IteratorImpl<true>;
-			using Reference = typename VulkanDynamicVector<T>::Reference;
-			using ConstReference = typename VulkanDynamicVector<T>::ConstReference;
-			using ReverseIterator = std::reverse_iterator<Iterator>;
-			using ConstReverseIterator = std::reverse_iterator<ConstIterator>;
-
-			VulkanFlatSlotMap(const QueueUsageFlags queueUsage, const vk::BufferUsageFlags bufferUsage, const char* name = "") : m_Data(queueUsage, bufferUsage, name) {}
-
-			VulkanFlatSlotMap(const SizeT capacity, const QueueUsageFlags queueUsage, const vk::BufferUsageFlags bufferUsage, const char* name = "") : m_Data(queueUsage, bufferUsage, name) {
-				Reserve(capacity);
-			}
-
-			VulkanFlatSlotMap(const VulkanFlatSlotMap&) = delete;
-			VulkanFlatSlotMap& operator=(const VulkanFlatSlotMap&) = delete;
-
-			VulkanFlatSlotMap(VulkanFlatSlotMap&& other) = default;
-			VulkanFlatSlotMap& operator=(VulkanFlatSlotMap&& other) = default;
-
-			void Reserve(SizeT capacity) {
-				m_Data.Reserve(capacity);
-				if constexpr (ENABLE_VERSIONING) {
-					m_Versions.reserve(capacity);
-				}
-
-				m_SlotStates.reserve(capacity);
-			}
-
-			template<typename... Args>
-			[[nodiscard]] Handle Emplace(Args&&... args) {
-				SizeT index;
-
-				const bool thresholdMet = m_Holes.size() > REUSE_THRESHOLD;
-				const bool clearInProgress = m_ReusedIndexCounter > 0;
-
-				if (thresholdMet || clearInProgress) {
-					if (thresholdMet && !clearInProgress) {
-						m_ReusedIndexCounter = m_Holes.size();
-					}
-					else {
-						m_ReusedIndexCounter--;
-					}
-
-					index = m_Holes.front();
-					m_Holes.pop_front();
-
-					new (&m_Data[index]) T(std::forward<Args>(args)...);
-
-					//m_Data[index] = std::move(T(std::forward<Args>(args)...));
-
-					if constexpr (ENABLE_VERSIONING) {
-						m_Versions[index]++;
-					}
-
-					m_SlotStates[index] = true;
-				} else {
-					index = m_Data.Size();
-					m_Data.EmplaceBack(std::forward<Args>(args)...);
-					m_SlotStates.push_back(true);
-
-					if constexpr (ENABLE_VERSIONING) {
-						m_Versions.emplace_back(1);
-					}
-				}
-
-				if constexpr (requires { m_Data[index].version = uint32_t{}; } && ENABLE_VERSIONING){
-					m_Data[index].version = m_Versions[index];
-				}
-
-				if constexpr (requires { m_Data[index].valid = bool{}; }) {
-					m_Data[index].valid = true;
-				}
-
-				m_OccupancyCounter++;
-
-				if constexpr (ENABLE_VERSIONING) {
-					return Handle{ index, m_Versions[index] };
-				}
-
-				return Handle{ index, 1 };
-			}
-
-			template<typename... Args>
-			bool EmplaceAt(const SizeT index, Args&&... args) {
-				static_assert(ENABLE_VERSIONING == false, "Index version of EmplaceAt should only be used with versioning turned off.");
-
-				// turned out i actually need pseudo sparse container capabilities here. Not idea as we construct all items inbetween the end and the index, but to fix that i need to use raw memory instead of a vector.
-				// but, regardless its not that common.
-				//if (index > RawSize()) {
-				//	if (index >= Capacity()) {
-				//		SizeT newSize = m_Data.Capacity() == 0 ? 4 : m_Data.Capacity() * 2.0f;
-				//		m_Data.Reserve(newSize);
-				//		m_SlotStates.reserve(newSize);
-				//	}
-				//
-				//	m_Data.ResizeNonReporting(index);
-				//	m_SlotStates.resize(index);
-				//}
-				//i need true sparse map (((
-
-				if (index == RawSize()) {
-					m_Data.EmplaceBack(std::forward<Args>(args)...);
-					m_SlotStates.push_back(true);
-				} else {
-					CORI_CORE_ASSERT(!m_SlotStates[index], "Double emplace at the same index {}", index);
-
-					new (&m_Data[index]) T(std::forward<Args>(args)...);
-					m_SlotStates[index] = true;
-				}
-
-				if constexpr (requires { m_Data[index].valid = bool{}; }) {
-					m_Data[index].valid = true;
-				}
-
-				m_OccupancyCounter++;
-				return true;
-			}
-
-			void Remove(const Handle handle) {
-				if (!IsHandleValid(handle)) {
-					return;
-				}
-
-				SizeT index = handle.GetIndex();
-
-				auto& obj = m_Data[index];
-				obj = {};
-
-				m_SlotStates[index] = false;
-				m_Holes.emplace_back(index);
-				m_OccupancyCounter--;
-			}
-
-			void RemoveAt(const SizeT index) {
-				static_assert(ENABLE_VERSIONING == false, "Index version of RemoveAt should only be used with versioning turned off.");
-
-				if (!IsIndexValid(index)) {
-					return;
-				}
-
-				auto& obj = m_Data[index];
-				obj = {};
-
-				m_SlotStates[index] = false;
-				m_OccupancyCounter--;
-			}
-
-			[[nodiscard]] std::optional<Reference> TryGet(const Handle handle) {
-				if (IsHandleValid(handle)) {
-					return m_Data[handle.GetIndex()];
-				}
-
-				return std::nullopt;
-			}
-
-			[[nodiscard]] std::optional<std::reference_wrapper<const T>> TryGet(const ConstHandle handle) const {
-				if (IsHandleValid(handle)) {
-					return std::cref(std::as_const(m_Data)[handle.GetIndex()]);
-				}
-
-				return std::nullopt;
-			}
-
-			[[nodiscard]] Reference operator[](const Handle handle) {
-				CORI_CORE_ASSERT(IsHandleValid(handle), "Accessed FlatSlotMap with an invalid handle.");
-				return m_Data[handle.GetIndex()];
-			}
-
-			[[nodiscard]] ConstReference operator[](const ConstHandle handle) const {
-				CORI_CORE_ASSERT(IsHandleValid(handle), "Accessed FlatSlotMap with an invalid handle.");
-				return std::as_const(m_Data)[handle.GetIndex()];
-			}
-
-			[[nodiscard]] Reference operator[](const SizeT index) {
-				CORI_CORE_ASSERT(index < m_Data.Size() && m_SlotStates[index], "Accessed FlatSlotMap with an invalid index.");
-				return m_Data[index];
-			}
-
-			[[nodiscard]] ConstReference operator[](const SizeT index) const {
-				CORI_CORE_ASSERT(index < m_Data.Size() && m_SlotStates[index], "Accessed FlatSlotMap with an invalid index.");
-				return std::as_const(m_Data)[index];
-			}
-
-			[[nodiscard]] Iterator begin() {
-				sul::dynamic_bitset<>::size_type firstIndex = m_SlotStates.find_first();
-
-				if (firstIndex == sul::dynamic_bitset<>::npos) {
-					return end();
-				}
-
-				return Iterator(this, firstIndex);
-			}
-
-			[[nodiscard]] Iterator end() {
-				return Iterator(this, static_cast<SizeT>(m_Data.Capacity()));
-			}
-
-			[[nodiscard]] ReverseIterator rbegin() {
-				return ReverseIterator(end());
-			}
-
-			[[nodiscard]] ReverseIterator rend() {
-				return ReverseIterator(begin());
-			}
-
-			[[nodiscard]] ConstIterator begin() const {
-				sul::dynamic_bitset<>::size_type firstIndex = m_SlotStates.find_first();
-
-				if (firstIndex == sul::dynamic_bitset<>::npos) {
-					return end();
-				}
-
-				return ConstIterator(this, firstIndex);
-			}
-
-			[[nodiscard]] ConstIterator end() const {
-				return ConstIterator(this, static_cast<SizeT>(m_Data.Capacity()));;
-			}
-
-			[[nodiscard]] ConstIterator cbegin() const {
-				return begin();
-			}
-
-			[[nodiscard]] ConstIterator cend() const {
-				return end();
-			}
-
-			[[nodiscard]] ConstReverseIterator rbegin() const {
-				return ConstReverseIterator(end());
-			}
-
-			[[nodiscard]] ConstReverseIterator rend() const {
-				return ConstReverseIterator(begin());
-			}
-
-			[[nodiscard]] ConstReverseIterator crbegin() const {
-				return ConstReverseIterator(end());
-			}
-
-			[[nodiscard]] ConstReverseIterator crend() const {
-				return ConstReverseIterator(begin());
-			}
-
-			[[nodiscard]] SizeT Size() const {
-				return m_OccupancyCounter;
-			}
-
-			[[nodiscard]] SizeT RawSize() const {
-				return m_Data.Size();
-			}
-
-			[[nodiscard]] SizeT Capacity() const {
-				return m_Data.Capacity();
-			}
-
-			[[nodiscard]] bool Empty() const {
-				return Size() == 0;
-			}
-
-			void Sync() {
-				m_Data.Sync();
-			}
-
-			[[nodiscard]] VulkanBuffer& GetVulkanBuffer() {
-				return m_Data.GetVulkanBuffer();
-			}
-
-			[[nodiscard]] const VulkanBuffer& GetVulkanBuffer() const {
-				return m_Data.GetVulkanBuffer();
-			}
-
-			[[nodiscard]] bool IsHandleValid(const ConstHandle handle) const {
-				if constexpr (ENABLE_VERSIONING) {
-					return IsIndexValid(handle.GetIndex()) && m_Versions[handle.GetIndex()] == handle.GetVersion();
-				}
-
-				return IsIndexValid(handle.GetIndex());
-			}
-
-			[[nodiscard]] bool IsIndexValid(const SizeT index) const {
-				return index < RawSize() && m_SlotStates[index];
-			}
-
-			[[nodiscard]] bool IsIndexOccupied(const SizeT index) const {
-				if (index >= RawSize()) {
-					return false;
-				}
-
-				return m_SlotStates[index];
-			}
-
-			[[nodiscard]] Handle GetIndexHandle(const SizeT index) const {
-				static_assert(ENABLE_VERSIONING == true, "GetIndexHandle should only be used with versioning turned on.");
-				CORI_CORE_ASSERT(IsIndexValid(index), "Invalid index passed to VulkanFlatSlotMap::GetIndexHandle.");
-				return { index, m_Versions[index] };
-			}
-
-			void Clear() {
-				m_Data.Clear();
-				if constexpr (ENABLE_VERSIONING) {
-					m_Versions.clear();
-				}
-				m_Holes.clear();
-				m_SlotStates.clear();
-				m_OccupancyCounter = 0;
-			}
-
-		protected:
-			friend Iterator;
-			friend ConstIterator;
-
-			VulkanDynamicVector<T> m_Data{};
-			sul::dynamic_bitset<> m_SlotStates{};
-			SizeT m_OccupancyCounter{ 0 };
-		private:
-			std::deque<SizeT> m_Holes{};
-			std::conditional_t<ENABLE_VERSIONING, std::vector<uint32_t>, uint8_t> m_Versions{};
-			uint32_t m_ReusedIndexCounter{ 0 };
-		};
-
 		static constexpr uint32_t TRANSFERS_IN_FLIGHT{ 3 };
 
+		//THIS IS LEGACY PILE OF GARBAGE!
 		class VulkanStreamingLine {
 		public:
 			struct ImageUploadRange {
@@ -1325,7 +933,6 @@ namespace Cori {
 			};
 
 		public:
-
 			struct GenericUpload {
 				std::variant<std::monostate, ImageUpload, BufferUpload> resourceUpload;
 				std::span<const Byte> data;
@@ -1379,13 +986,24 @@ namespace Cori {
 
 		};
 
-		template <typename T, QueueUsageFlags QUEUE_USAGE, vk::BufferUsageFlags BUFFER_USAGE, glz::string_literal NAME, typename Allocator = std::allocator<T>>
+		template <typename T, QueueUsageFlags QUEUE_USAGE, vk::BufferUsageFlags BUFFER_USAGE, glz::string_literal NAME, bool ENABLE_POISON = true, typename Allocator = std::allocator<T>> requires (sizeof(T) > 4)
 		class VulkanGPUSyncedSequentialStorage {
-			struct PendingReallocation {
-				VulkanBuffer srcBuffer;
-				uint64_t size{};
-				bool active{ false };
+			struct ScatterJob {
+				uint64_t payloadBDA{};
+				uint64_t indicesBDA{};
+				uint32_t count{};
 			};
+
+			struct PC {
+				uint64_t dst{};
+				uint64_t payload{};
+				uint64_t indices{};
+				uint32_t unitsPerElement{};
+				uint32_t totalUnits{};
+				uint32_t stride{};
+				uint32_t pad{};
+			};
+
 		public:
 			using ValueType = T;
 			using SizeType = std::allocator_traits<Allocator>::size_type;
@@ -1393,13 +1011,16 @@ namespace Cori {
 			using Reference = T&;
 			using ConstReference = const T&;
 
-			VulkanGPUSyncedSequentialStorage() = default;
+			VulkanGPUSyncedSequentialStorage() {
+				VulkanContainerSync::RegisterContainer(this, {std::cw<&VulkanGPUSyncedSequentialStorage::Gather>, this}, {std::cw<&VulkanGPUSyncedSequentialStorage::RecordCopy>, this}, {std::cw<&VulkanGPUSyncedSequentialStorage::Scatter>, this});
+			}
 
 			explicit VulkanGPUSyncedSequentialStorage(const SizeType capacity) {
 				ReallocateNonReporting(capacity);
 			}
 
 			~VulkanGPUSyncedSequentialStorage() {
+				VulkanContainerSync::DeregisterContainer(this);
 				ReleaseResources();
 			}
 
@@ -1407,6 +1028,7 @@ namespace Cori {
 			VulkanGPUSyncedSequentialStorage& operator=(const VulkanGPUSyncedSequentialStorage&) = delete;
 
 			VulkanGPUSyncedSequentialStorage(VulkanGPUSyncedSequentialStorage&& other) noexcept {
+				VulkanContainerSync::RegisterContainer(this, {&VulkanGPUSyncedSequentialStorage::Gather, this}, {&VulkanGPUSyncedSequentialStorage::RecordCopy, this}, {&VulkanGPUSyncedSequentialStorage::Scatter, this});
 				Steal(std::move(other));
 			}
 
@@ -1428,7 +1050,7 @@ namespace Cori {
 
 			[[nodiscard]] Reference operator[](const SizeType index) {
 				CORI_CORE_ASSERT(index < m_Capacity, "VulkanGPUSyncedSequentialStorage '{}' index '{}' out of bounds.", NAME.sv(), index);
-				ReportChange(index * sizeof(T), sizeof(T));
+				m_ChangedElements.set(index);
 				return m_Data[index];
 			}
 
@@ -1444,58 +1066,178 @@ namespace Cori {
 				return m_Capacity;
 			}
 
-			void Sync() {
+			void Gather() {
 				if (m_ResizeRequired) {
 					ResizeBuffers(m_Capacity);
 					m_ResizeRequired = false;
 				}
 
-				uint32_t frameIndex = VulkanEngine::GetCurrentFrameInFlight();
+				uint64_t count = m_ChangedElements.count();
 
-				auto& reaclloc = m_PendingReallocations[frameIndex];
-				if (reaclloc.active) {
-					reaclloc.active = false;
+				if (count == 0) {
+					return;
+				}
 
-					if (m_IsBAR) {
-						ReportChange(0, reaclloc.size);
-						reaclloc.srcBuffer.Destroy();
-					}
-					else {
-						VulkanDynamicContainerUploadManager::RecordCopy(reaclloc.srcBuffer, m_GPUBuffers[frameIndex].m_Buffer, reaclloc.size);
+				const uint32_t frameInFlight = VulkanEngine::GetNextFrameInFlight();
+				VulkanVirtualBuffer payload = VulkanVirtualBufferAllocator::CreateVirtualUploadBuffer(count * sizeof(T), 16, frameInFlight, "Scatter payload");
+				VulkanVirtualBuffer indices = VulkanVirtualBufferAllocator::CreateVirtualUploadBuffer(count * sizeof(uint32_t), 4, frameInFlight, "Scatter indices");
+				Byte* payloadData = payload.GetMappedData();
+				auto* indexData = reinterpret_cast<uint32_t*>(indices.GetMappedData());
+
+				const T* source = m_Data;
+				Byte* payloadOut = payloadData;
+				uint32_t* indexOut = indexData;
+				const auto* blocks = m_ChangedElements.data();
+				const uint64_t blockCount = m_ChangedElements.num_blocks();
+				constexpr uint64_t bitsPerBlock = sul::dynamic_bitset<>::bits_per_block;
+
+				for (uint64_t block = 0; block < blockCount; block++) {
+					auto bits = blocks[block];
+					while (bits != 0) {
+						const uint64_t index = block * bitsPerBlock + std::countr_zero(bits);
+
+						bits &= bits - 1;
+						*indexOut = static_cast<uint32_t>(index);
+						indexOut++;
+						std::memcpy(payloadOut, static_cast<const void*>(source + index), sizeof(T));
+						payloadOut += sizeof(T);
 					}
 				}
 
-				if (Utility::IsSet(m_IsDirtyMask, frameIndex)) {
+				payload.FlushWrites();
+				indices.FlushWrites();
 
-					if (!m_IsBAR) {
-						VulkanDynamicContainerUploadManager::BeginUpdate(m_GPUBuffers[frameIndex].m_Buffer);
+				m_ScatterJob = ScatterJob{
+					.payloadBDA = payload.GetBDA(),
+					.indicesBDA = indices.GetBDA(),
+					.count = count
+				};
+
+				m_ChangedElements.reset();
+			}
+
+			void RecordCopy(vk::CommandBuffer cmb) {
+				if (m_NextBuffer) {
+					if (m_GPUBuffer.m_Buffer) {
+						vk::BufferMemoryBarrier2 br{
+							.srcStageMask = s_GenericStages,
+							.srcAccessMask = s_GenericReadAccess | vk::AccessFlagBits2::eShaderStorageWrite,
+							.dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+							.dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+							.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+							.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+							.buffer = m_GPUBuffer.m_Buffer,
+							.offset = 0,
+							.size = VK_WHOLE_SIZE
+						};
+
+						cmb.pipelineBarrier2(vk::DependencyInfo{
+							.bufferMemoryBarrierCount = 1,
+							.pBufferMemoryBarriers = &br
+						});
+
+						vk::BufferCopy bc{
+							.srcOffset = 0,
+							.dstOffset = 0,
+							.size = m_OldSize * sizeof(T)
+						};
+
+						cmb.copyBuffer(m_GPUBuffer.m_Buffer, m_NextBuffer.value().m_Buffer, bc);
+
+						br = {
+							.srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+							.srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+							.dstStageMask = s_GenericStages,
+							.dstAccessMask = s_GenericReadAccess,
+							.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+							.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+							.buffer = m_NextBuffer.value().m_Buffer,
+							.offset = 0,
+							.size = VK_WHOLE_SIZE
+						};
+
+						cmb.pipelineBarrier2(vk::DependencyInfo{
+							.bufferMemoryBarrierCount = 1,
+							.pBufferMemoryBarriers = &br
+						});
+
+						DeletionQueue::PushBuffer(m_GPUBuffer, FRAMES_IN_FLIGHT);
 					}
 
-					uint64_t currentRangeBeginning = m_SectorStates[frameIndex].find_first();
-					while (currentRangeBeginning != sul::dynamic_bitset<>::npos) {
-						uint64_t currentRangeEnd = m_SectorStates[frameIndex].find_sequence_end(currentRangeBeginning);
+					m_GPUBuffer = m_NextBuffer.value();
 
-						uint64_t offset = currentRangeBeginning * SECTOR_SIZE;
-						const uint64_t lastSector = m_SectorStates[frameIndex].size() - 1;
-						uint64_t size = (currentRangeEnd - currentRangeBeginning) * SECTOR_SIZE + (currentRangeEnd == lastSector ? m_LastSectorSize : SECTOR_SIZE);
+					m_NextBuffer.reset();
+				}
+			}
 
-						if (m_IsBAR) {
-							auto result = VulkanEngine::GetAllocator().copyMemoryToAllocation(reinterpret_cast<void*>(reinterpret_cast<uint64_t>(m_Data) + offset), m_GPUBuffers[frameIndex].m_Allocation, offset, size);
-							CORI_CORE_ASSERT(result == vk::Result::eSuccess, "Failed to copy upload data to allocation of VulkanGPUSyncedSequentialStorage. Error: {}", vk::to_string(result));
-						} else {
-							VulkanDynamicContainerUploadManager::Upload(reinterpret_cast<void*>(reinterpret_cast<uint64_t>(m_Data) + offset), size, offset);
-						}
+			void Scatter(vk::CommandBuffer cmb) {
+				if (m_ScatterJob) {
+					EnsureShaders();
 
-						currentRangeBeginning = m_SectorStates[frameIndex].find_next(currentRangeEnd);
+					vk::BufferMemoryBarrier2 br{
+						.srcStageMask = s_GenericStages,
+						.srcAccessMask = s_GenericReadAccess | vk::AccessFlagBits2::eShaderStorageWrite,
+						.dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+						.dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+						.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+						.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+						.buffer = m_GPUBuffer.m_Buffer,
+						.offset = 0,
+						.size = VK_WHOLE_SIZE
+					};
+
+					cmb.pipelineBarrier2(vk::DependencyInfo{
+						.bufferMemoryBarrierCount = 1,
+						.pBufferMemoryBarriers = &br
+					});
+
+					uint32_t unitsPerElement = sizeof(T) / (sizeof(T) % 16 == 0 ? 16 : 4);
+					uint32_t units = m_ScatterJob.value().count * unitsPerElement;
+
+					uint32_t groups = (units + 63) / 64;
+					CORI_CORE_ASSERT(groups <= 65535, "Out of dispatch groups");
+					VulkanShaderManager::Bind(m_ScatterShader.GetHandle(), cmb);
+
+					PC pc{
+						.dst = m_GPUBuffer.GetBDA(),
+						.payload = m_ScatterJob.value().payloadBDA,
+						.indices = m_ScatterJob.value().indicesBDA,
+						.unitsPerElement = unitsPerElement,
+						.totalUnits = units,
+						.stride = groups * 64
+					};
+
+					cmb.pushConstants(VulkanGlobalLayoutManager::GetGlobalPipelineLayout(), vk::ShaderStageFlagBits::eAll, 0, sizeof(PC), &pc);
+					cmb.dispatch(groups, 1, 1);
+
+					br = {
+						.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+						.srcAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+						.dstStageMask = s_GenericStages,
+						.dstAccessMask = s_GenericReadAccess,
+						.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+						.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+						.buffer = m_GPUBuffer.m_Buffer,
+						.offset = 0,
+						.size = VK_WHOLE_SIZE
+					};
+
+					cmb.pipelineBarrier2(vk::DependencyInfo{
+						.bufferMemoryBarrierCount = 1,
+						.pBufferMemoryBarriers = &br
+					});
+
+					m_ScatterJob.reset();
+				}
+			}
+
+			void EnsureShaders() {
+				if (!m_ScatterShader.IsInitialized()) {
+					if (sizeof(T) % 16 == 0) {
+						m_ScatterShader = Core::AssetManager2::Load<ComputeShader>("enginedata://shaders/Scatter16.json");
+					} else {
+						m_ScatterShader = Core::AssetManager2::Load<ComputeShader>("enginedata://shaders/Scatter4.json");
 					}
-
-					if (!m_IsBAR) {
-						VulkanDynamicContainerUploadManager::EndUpdate();
-					}
-
-					m_SectorStates[frameIndex].reset();
-
-					Utility::Reset(m_IsDirtyMask, frameIndex);
 				}
 			}
 
@@ -1528,9 +1270,7 @@ namespace Cori {
 				m_Capacity = newCapacity;
 				m_OldSize = carriedOverCount;
 
-				for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
-					m_SectorStates[i].resize(std::ceil(static_cast<float>(newCapacity * sizeof(T)) / static_cast<float>(SECTOR_SIZE)), false);
-				}
+				m_ChangedElements.resize(newCapacity);
 
 				m_ResizeRequired = newCapacity != 0;
 
@@ -1543,8 +1283,8 @@ namespace Cori {
 			}
 
 			void PoisonRange([[maybe_unused]] const SizeType start, [[maybe_unused]] const SizeType count) {
-				#ifdef DEBUG_BUILD
-				if (count == 0) {
+				#if defined(DEBUG_BUILD) && !defined(CORI_ENABLE_PROFILING)
+				if (!ENABLE_POISON || count == 0) {
 					return;
 				}
 
@@ -1565,26 +1305,20 @@ namespace Cori {
 			}
 
 			void ReportChange(const uint64_t startOffset, const uint64_t size) {
-				uint32_t affectedSectorStart = std::floor(startOffset / SECTOR_SIZE);
-				uint32_t affectedSectorEnd = std::floor((startOffset + size - 1) / SECTOR_SIZE);
+				const uint64_t firstElement = startOffset / sizeof(T);
+				const uint64_t lastElement = (startOffset + size - 1) / sizeof(T);
 
-				CORI_CORE_ASSERT(size != 0 && affectedSectorEnd < m_SectorStates[0].size(), "Change reported to VulkanGPUSyncedSequentialStorage '{}' at offset '{}' with size '{}' is out of the storage bounds.", NAME.sv(), startOffset, size);
+				CORI_CORE_ASSERT(size != 0 && lastElement < m_ChangedElements.size(), "Change reported to VulkanGPUSyncedSequentialStorage '{}' at offset '{}' with size '{}' is out of the storage bounds.", NAME.sv(), startOffset, size);
 
-				for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
-					m_SectorStates[i].set(affectedSectorStart, affectedSectorEnd - affectedSectorStart + 1, true);
-				}
-
-				m_IsDirtyMask = UINT8_MAX;
+				m_ChangedElements.set(firstElement, lastElement - firstElement + 1, true);
 			}
 
 			[[nodiscard]] VulkanBuffer& GetVulkanBuffer() {
-				uint32_t frameIndex = VulkanEngine::GetCurrentFrameInFlight();
-				return m_GPUBuffers[frameIndex];
+				return m_GPUBuffer;
 			}
 
 			[[nodiscard]] const VulkanBuffer& GetVulkanBuffer() const {
-				uint32_t frameIndex = VulkanEngine::GetCurrentFrameInFlight();
-				return m_GPUBuffers[frameIndex];
+				return m_GPUBuffer;
 			}
 
 		private:
@@ -1599,93 +1333,29 @@ namespace Cori {
 					.pQueueFamilyIndices = sharingSettings.second.data()
 				};
 
-				vma::AllocationCreateInfo BARAlloc {
-					.flags = vma::AllocationCreateFlagBits::eHostAccessSequentialWrite | vma::AllocationCreateFlagBits::eHostAccessAllowTransferInstead | vma::AllocationCreateFlagBits::eMapped,
-					.usage = vma::MemoryUsage::eAuto,
-					.requiredFlags = vk::MemoryPropertyFlagBits::eDeviceLocal
-				};
-
 				vma::AllocationCreateInfo localAlloc {
 					.usage = vma::MemoryUsage::eAuto,
 					.requiredFlags = vk::MemoryPropertyFlagBits::eDeviceLocal
 				};
 
+				VulkanBuffer::CreateInfo info {
+					.bufferCreateInfo = &bufferCreateInfo,
+					.allocationCreateInfo = &localAlloc,
+				};
 
-				for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; ++i) {
-					VulkanBuffer::CreateInfo info {
-						.bufferCreateInfo = &bufferCreateInfo,
-						.allocationCreateInfo = &BARAlloc,
-					};
+				std::string name = std::format("{} GPU buffer", NAME.sv());
+				info.name = name.c_str();
+				m_NextBuffer = VulkanBuffer::Create(info);
 
-					if (m_GPUBuffers[i].m_Buffer) {
-						m_PendingReallocations[i].srcBuffer = m_GPUBuffers[i];
-						m_PendingReallocations[i].size = std::min<uint64_t>(sizeof(T) * m_OldSize, m_GPUBuffers[i].m_Size);
-						m_PendingReallocations[i].active = true;
-					}
-
-					#ifdef DEBUG_BUILD
-					std::string name = std::format("{} GPU buffer {}", NAME.sv(), i);
-					info.name = name.c_str();
-					#endif
-
-					m_GPUBuffers[i] = VulkanBuffer::Create(info);
-				}
-
-				std::array<bool, FRAMES_IN_FLIGHT> isBufferBAR{};
-				isBufferBAR.fill(true);
-				m_IsBAR = true;
-
-				const uint64_t totalBytes = newSize * sizeof(T);
-				uint32_t lastSectorSize = totalBytes % SECTOR_SIZE;
-				m_LastSectorSize = lastSectorSize != 0 ? lastSectorSize : SECTOR_SIZE;
-
-				for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
-					auto propertyFlags = VulkanEngine::GetAllocator().getAllocationMemoryProperties(m_GPUBuffers[i].m_Allocation);
-					if (!(propertyFlags & vk::MemoryPropertyFlagBits::eHostVisible)) {
-						isBufferBAR[i] = false;
-						m_IsBAR = false;
-					}
-				}
-
-				if (!m_IsBAR) {
-					VulkanDynamicContainerUploadManager::FallbackListener();
-					for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
-						if (isBufferBAR[i]) {
-
-							VulkanBuffer::CreateInfo info {
-								.bufferCreateInfo = &bufferCreateInfo,
-								.allocationCreateInfo = &localAlloc,
-							};
-
-							m_GPUBuffers[i].Destroy();
-
-							#ifdef DEBUG_BUILD
-							std::string name = std::format("{} GPU buffer {}", NAME.sv(), i);
-							info.name = name.c_str();
-							#endif
-
-							m_GPUBuffers[i] = VulkanBuffer::Create(info);
-						}
-					}
-				}
+				m_Capacity = newSize;
 			}
 
 			void ReleaseGPUBuffers() {
-				for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
-					if (m_PendingReallocations[i].active) {
-						DeletionQueue::PushBuffer(m_PendingReallocations[i].srcBuffer, i);
-						m_PendingReallocations[i] = PendingReallocation{};
-					}
-
-					if (m_GPUBuffers[i].m_Buffer) {
-						DeletionQueue::PushBuffer(m_GPUBuffers[i], i);
-						m_GPUBuffers[i] = VulkanBuffer{};
-					}
+				if (m_NextBuffer) {
+					DeletionQueue::PushBuffer(m_NextBuffer.value());
 				}
 
-				m_LastSectorSize = SECTOR_SIZE;
-				m_IsBAR = false;
-				m_IsDirtyMask = 0;
+				DeletionQueue::PushBuffer(m_GPUBuffer);
 			}
 
 			void ReleaseResources() {
@@ -1703,39 +1373,42 @@ namespace Cori {
 				m_Capacity = other.m_Capacity;
 				other.m_Capacity = 0;
 
-				for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++) {
-					m_GPUBuffers[i] = other.m_GPUBuffers[i];
-					other.m_GPUBuffers[i] = VulkanBuffer{};
-					m_SectorStates[i] = std::move(other.m_SectorStates[i]);
-					m_PendingReallocations[i] = other.m_PendingReallocations[i];
-					other.m_PendingReallocations[i] = PendingReallocation{};
-				}
+				m_GPUBuffer = std::move(other.m_GPUBuffer);
+				m_ChangedElements = std::move(other.m_ChangedElements);
+				m_ScatterShader = std::move(other.m_ScatterShader);
 
-				m_LastSectorSize = other.m_LastSectorSize;
-				other.m_LastSectorSize = SECTOR_SIZE;
-				m_IsBAR = other.m_IsBAR;
-				other.m_IsBAR = false;
-				m_IsDirtyMask = other.m_IsDirtyMask;
-				other.m_IsDirtyMask = 0;
 				m_ResizeRequired = other.m_ResizeRequired;
 				other.m_ResizeRequired = false;
 				m_OldSize = other.m_OldSize;
 				other.m_OldSize = 0;
+
+				m_ScatterJob = other.m_ScatterJob;
+				other.m_ScatterJob.reset();
+				m_NextBuffer = std::move(other.m_NextBuffer);
+				other.m_NextBuffer.reset();
 			}
 
 			[[no_unique_address]] Allocator m_Allocator{};
 			T* m_Data{ nullptr };
 			SizeType m_Capacity{ 0 };
-			std::array<VulkanBuffer, FRAMES_IN_FLIGHT> m_GPUBuffers;
-			std::array<sul::dynamic_bitset<>, FRAMES_IN_FLIGHT> m_SectorStates;
-			std::array<PendingReallocation, FRAMES_IN_FLIGHT> m_PendingReallocations;
-			uint32_t m_LastSectorSize{ SECTOR_SIZE };
-			bool m_IsBAR{ false };
-			uint8_t m_IsDirtyMask{ 0 };
+			VulkanBuffer m_GPUBuffer;
+			std::optional<VulkanBuffer> m_NextBuffer;
+			std::optional<ScatterJob> m_ScatterJob;
+			sul::dynamic_bitset<> m_ChangedElements;
 			bool m_ResizeRequired{ false };
 			uint64_t m_OldSize{ 0 };
+			Core::AssetRef<ComputeShader> m_ScatterShader{ Core::Internal::EmptyRef };
 
-			static constexpr uint32_t SECTOR_SIZE{ 4 * 1024 }; //4kb
+			static constexpr vk::PipelineStageFlags2 s_GenericStages =
+				vk::PipelineStageFlagBits2::eDrawIndirect |
+				vk::PipelineStageFlagBits2::eVertexShader |
+				vk::PipelineStageFlagBits2::eFragmentShader |
+				vk::PipelineStageFlagBits2::eComputeShader;
+
+			static constexpr vk::AccessFlags2 s_GenericReadAccess =
+				vk::AccessFlagBits2::eShaderRead |
+				vk::AccessFlagBits2::eUniformRead |
+				vk::AccessFlagBits2::eShaderStorageRead;
 		};
 
 

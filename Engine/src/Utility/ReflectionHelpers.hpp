@@ -27,5 +27,12 @@ namespace Cori {
 			}
 			return false;
 		}
+
+		template <typename E> requires std::is_enum_v<E>
+		constexpr bool IsEnumerator(E value) {
+			template for (constexpr auto e : std::define_static_array(std::meta::enumerators_of(^^E)))
+				if (value == [:e:]) return true;
+			return false;
+		}
 	}
 }

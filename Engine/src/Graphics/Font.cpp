@@ -195,7 +195,7 @@ namespace Cori {
 				msdf_atlas::GeneratorAttributes attributes;
 				attributes.scanlinePass = true;
 				generator.setAttributes(attributes);
-				int32_t n = std::thread::hardware_concurrency();
+				int32_t n = std::jthread::hardware_concurrency();
 				if (n == 1) {
 					generator.setThreadCount(n);
 				}

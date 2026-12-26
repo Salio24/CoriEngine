@@ -5,6 +5,6 @@
         "assetDeletionPolicy": "eRefCounted"
     },
     "AssetData": {
-        "image": "Sponza_Tex_01_MetalRough.jpg"
+        "image": "Sponza_Tex_01_MetalRough.bc3.lz4.ctex"
     }
 }

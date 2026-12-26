@@ -623,6 +623,7 @@ namespace Cori {
 			//FIXME: use file watcher instead of brute-forcing it, costs 250ms on a torture test (1945 folders 12649 asset files)
 			static void ScanAndReload();
 
+			//yea turns out this bitch stutters during load storms
 			static CORI_PROFILE_LOCKABLE_TYPE(std::mutex)& GetMutex() {
 				return Get().m_Mutex;
 			}
@@ -694,6 +695,8 @@ namespace Cori {
 			uint32_t m_NextVectorKey{ 0 };
 			std::atomic<uint32_t> m_PublishedCount{ 0 };
 
+			//yay who would've thought that using a mutex that mt and rt AND WORKERS take is a bad idea huh? (and there is a deadlock)
+			//TODO: get rid of this bitch
 			CORI_PROFILE_LOCKABLE_N(std::mutex, m_Mutex, "AssetManager2 registry lock");
 
 			static std::unique_ptr<AssetManager2> s_Instance;

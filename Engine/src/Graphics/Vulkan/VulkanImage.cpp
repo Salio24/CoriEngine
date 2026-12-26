@@ -37,7 +37,9 @@ namespace Cori {
 
 			m_Image = nullptr;
 
+			#ifdef DEBUG_BUILD
 			m_Name = "";
+			#endif
 			m_Extent3D = vk::Extent3D();
 			m_Format = vk::Format();
 			m_MipLevels = 0;

@@ -300,6 +300,7 @@ inline const std::string CORI_SECOND_LINE_SPACING = "[" + std::string(43, '-') +
 	#define CORI_CORE_DEBUG_TAGGED(...) CORI_LOG_CORE_TAGGED(::Cori::LogLevel::eDebug, __VA_ARGS__)
 	#define CORI_CORE_INFO_TAGGED(...)  CORI_LOG_CORE_TAGGED(::Cori::LogLevel::eInfo, __VA_ARGS__)
 
+	//TODO: make assert to be an actual function with [[gnu::cold, gnu::noinline]]
 	#define CORI_CORE_ASSERT(x, ...) if (!(x)) { (SPDLOG_LOGGER_CRITICAL(::Cori::Logger::GetCoreLogger(), "Assertion failed. Message: " __VA_ARGS__), ::Cori::Logger::GetCoreLogger()->critical("    Assertion: {} \n Stacktrace: \n{}", std::string(#x), std::to_string(std::stacktrace::current()))); spdlog::shutdown(); CORI_PROFILER_MSG_SCF(Cori::ProfileMessageSeverity::eFatal, 0xFFFF0000, "CORE ASSERT: %s", #x); BUGTRAP; }
 	#define CORI_CORE_VERIFY(x, ...) (!(x) ? (SPDLOG_LOGGER_CRITICAL(::Cori::Logger::GetCoreLogger(), "Verify failed. Message: " __VA_ARGS__), ::Cori::Logger::GetCoreLogger()->critical("    Function: {} \n Verify: {}", __PRETTY_FUNCTION__, std::string(#x)), true) : false) //TODO: remove
 

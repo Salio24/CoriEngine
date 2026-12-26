@@ -9,6 +9,7 @@
 #include "Core/AssetManager/AssetDependencies.hpp"
 #include <backends/imgui_impl_vulkan.h>
 #include "VulkanFlagsGlaze.hpp"
+#include "VulkanUploadSubsystem.hpp"
 #include "Graphics/RenderThreadCommandQueue.hpp"
 #include "Core/AssetManager/AssetHandleAllocator.hpp"
 #include "Core/DataStructures/SparseFlatSlotMap.hpp"
@@ -28,7 +29,11 @@ namespace Cori {
 		};
 
 		class VulkanTextureManager {
-			struct Params {};
+			struct Params {
+				TextureStreamingType streamingType{};
+				uint64_t ticket{};
+				bool discard{ false };
+			};
 
 			class WorkerPayload {
 			public:
@@ -100,6 +105,14 @@ namespace Cori {
 				uint32_t loadGen{ 0 };
 			};
 
+			struct TextureInTransfer2 {
+				VulkanImage image;
+				Core::Handle<Texture2> texture;
+				vk::ImageSubresourceLayers subresource;
+				uint32_t loadGen{ 0 };
+				uint64_t ticket{ 0 };
+			};
+
 			struct InTransferSlot {
 				uint64_t ticket{ 0 };
 				std::vector<TextureInTransfer> texturesInTransfer;
@@ -125,12 +138,38 @@ namespace Cori {
 				}
 			};
 
+			enum class TextureCompressionType : uint32_t {
+				eNone = 0,
+				eGDeflate = 1,
+				eZstd = 2,
+				eLz4 = 3
+			};
+
+			struct CtextHeader {
+				static constexpr std::array<char, 8> s_Magic{ 'C', 'O', 'R', 'I', 'T', 'E', 'X', 'T' };
+				static constexpr uint32_t s_PlainFieldsSize{ 48 };
+				std::array<char, 8> magic;
+				uint32_t version;
+				vk::Format format;
+				uint32_t width;
+				uint32_t height;
+				uint32_t payloadOffset;
+				uint32_t payloadSize;
+				TextureCompressionType compressionType;
+				uint32_t chunkBytes;
+				uint32_t chunks;
+				uint32_t compressedSize;
+				std::vector<uint32_t> chunkEnds;
+			};
+
 		public:
 			~VulkanTextureManager();
 
 			static void Init();
 
 			static void Shutdown();
+
+			static void AllocateMemoryPool();
 
 			template<typename T> requires std::same_as<Texture2, T>
 			[[nodiscard]] static Core::Handle<Texture2> AllocateHandle() {
@@ -203,6 +242,26 @@ namespace Cori {
 
 			static VulkanTextureManager& Get();
 
+			static std::expected<CtextHeader, ErrorCode> ReadTextureHeader(int32_t fd, const std::filesystem::path& path);
+
+			static std::optional<ErrorCode> DecodeChunk(const TextureCompressionType type, Byte* out, const uint64_t outBytes, const Byte* in, const uint64_t inBytes);
+
+			std::expected<WorkerPayload, ErrorCode> YetAnotherLoadFunction(const std::filesystem::path& path, const std::string& name);
+
+			VulkanImage CreateHostCopyTarget(const uint32_t width, const uint32_t height, const vk::Format format, const char* name);
+
+			VulkanImage CreateStagingTarget(uint32_t width, uint32_t height, vk::Format format, const char* name);
+
+			bool TryTakeHostCopySlot(const uint32_t limit);
+
+			void WaitForHostCopySlot(const uint32_t limit);
+
+			void FreeHostCopySlot();
+
+			bool HostCopyAvailable();
+
+			bool FitsMemoryPool(const vk::ImageCreateInfo& imageCreateInfo);
+
 			void CreateTexture(const Core::Handle<Texture2> handle, const vk::ImageType type, const vk::Format format, const vk::Extent3D& extent, const uint32_t mipCount, const uint32_t layerCount, const vk::SampleCountFlagBits sampleFlags, const char* name = "");
 
 			bool UpdateTexture(const Core::Handle<Texture2> handle, std::vector<Byte>&& pixels, const vk::Offset3D& offset, const vk::Extent3D& extent, const vk::ImageSubresourceLayers& subresourceLayers, const uint32_t loadGen);
@@ -227,6 +286,8 @@ namespace Cori {
 
 			Core::SparseFlatSlotMap<Texture2, 0, false> m_TexturePool;
 
+			std::atomic<uint32_t> m_HostCopiesRunning;
+
 			tbb::concurrent_vector<std::atomic<uint64_t>> m_ImGuiDescriptorSets;
 			std::mutex m_ImGuiBindingMutex;
 			std::vector<Core::Handle<Texture2>> m_PendingImGuiBindings;
@@ -239,10 +300,15 @@ namespace Cori {
 			vk::ImageView m_WhiteView;
 
 			std::vector<uint32_t> m_FreeTextureDescriptorSlots;
+
+			//TODO: change to sparse map
 			VulkanDynamicVector<GPUAssetTable> m_GPUAssetTables{ QueueUsageFlagBits::eGraphics, vk::BufferUsageFlagBits::eShaderDeviceAddress, "Texture Asset Look Up Table" };
 
 			std::array<InTransferSlot, TRANSFERS_IN_FLIGHT + 2> m_TexturesInTransfer;
 			std::queue<QueuedUpload> m_QueuedUploads;
+
+			std::deque<TextureInTransfer2> m_LoadingQueue;
+
 			std::vector<vk::ImageMemoryBarrier2> m_BarrierCache;
 
 			std::mutex m_SamplerMutex;
@@ -250,9 +316,15 @@ namespace Cori {
 			std::unordered_map<vk::SamplerCreateInfo, SamplerHandle, SCIHasher> m_SamplerMap;
 			std::unordered_map<std::string, SamplerHandle, TransparentHash, TransparentEqual> m_SamplerAliases;
 
+			vma::Pool m_TextureMemoryPool;
+			bool m_CanUseHostImageCopy{ false };
+			uint32_t m_PoolMemoryType{};
+			uint64_t m_PoolBlockBytes{};
+
 			static constexpr uint32_t s_PlaceholderTextureDescriptorIndex{ 0 };
 			static constexpr uint32_t s_WhiteTextureDescriptorIndex{ 1 };
 			static constexpr vk::ImageLayout s_DstLayout{ vk::ImageLayout::eShaderReadOnlyOptimal };
+			static constexpr uint32_t s_PageAlign{ 4096 };
 
 			static std::unique_ptr<VulkanTextureManager> s_Instance;
 		};

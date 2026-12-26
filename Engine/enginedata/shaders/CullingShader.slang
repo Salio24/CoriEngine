@@ -85,6 +85,7 @@ void cmgMain(uint3 threadID : SV_DispatchThreadID) {
 		uint32_t groupID = batchInfo.ownerGroup;
 
 		Mesh mesh = pc.meshDataBuffer[batchInfo.mesh.index];
+		if (mesh.version != batchInfo.mesh.version) { mesh.indexCount = 0; }
 
 		uint32_t commandIndex = pc.commandCountBuffer[groupID].add(1);
 

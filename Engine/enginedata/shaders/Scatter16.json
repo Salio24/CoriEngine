@@ -1,0 +1,12 @@
+{
+  "Metadata": {
+    "assetTypename": "ComputeShader",
+    "assetType": "eSecondary",
+    "assetDeletionPolicy": "eRefCounted",
+    "assetFiles": [ "ScatterUpload.spv" ]
+  },
+  "AssetData": {
+    "spv": "ScatterUpload.spv",
+    "computeEntry": "scatter16"
+  }
+}

@@ -566,7 +566,7 @@ namespace Cori {
 						CORI_PROFILER_MSG_CFP(Cori::ProfileParts::RenderingAssets, Cori::ProfileColors::Loaded, "%s Handle=[%u, %u] LOADED, real mesh now drawable (indexCount=%u, firstIndex=%u) (ticket %llu)", CORI_CLEAN_TYPE_NAME(Mesh), inTransferMesh.mesh.GetIndex(), inTransferMesh.mesh.GetVersion(), meshData.indexCount, meshData.firstIndex, static_cast<unsigned long long>(ticket));
 					}
 
-					VulkanEngine::AddWaitTimelineSemaphore(VulkanStreamingLine::GetTimelineSemaphoreHandle(), ticket, vk::PipelineStageFlagBits::eVertexShader);
+					VulkanEngine::AddWaitTimelineSemaphore(VulkanStreamingLine::GetTimelineSemaphoreHandle(), ticket, vk::PipelineStageFlagBits::eAllCommands);
 
 					inTransferAssets.clear();
 				}

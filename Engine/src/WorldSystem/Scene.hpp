@@ -32,7 +32,7 @@ namespace Cori {
 				((m_Registry.emplace<T>(entity)), ...);
 				const auto& uuidComp = m_Registry.emplace<Components::Entity::UUID>(entity);
 				m_UUIDToEntity.insert({ uuidComp.m_UUID, entity });
-				CORI_CORE_TRACE_TAGGED({ Logger::Tags::World::Self, Logger::Tags::World::Scene::Self }, "Created Entity With ID: {}, Version: {}, Name: {}", entt::to_integral(entity), entt::to_version(entity), name);
+				CORI_CORE_TRACE_TAGGED({ Logger::Tags::World::Self, Logger::Tags::World::Scene::Self }, "Created Entity With ID: {}, Version: {}, Name: {}", entt::to_entity(entity), entt::to_version(entity), name);
 				Entity e = entt::handle{m_Registry, entity};
 				e.AddComponent<Components::Entity::Transform>();
 				e.AddComponent<Internal::SceneID>(m_SceneID);
@@ -148,6 +148,10 @@ namespace Cori {
 				if (m_RegisteredSystems.contains(std::type_index(typeid(T)))) {
 					m_RegisteredSystems.erase(std::type_index(typeid(T)));
 					CORI_CORE_DEBUG_TAGGED({ Logger::Tags::World::Self, Logger::Tags::World::Scene::Self }, "System '{}' has been unregistered for scene '{}'", CORI_CLEAN_TYPE_NAME(T), m_Name);
+
+					std::erase_if(m_SystemPriority, [](auto& pair) {
+						return pair.second == std::type_index(typeid(T));
+					});
 				}
 			}
 
